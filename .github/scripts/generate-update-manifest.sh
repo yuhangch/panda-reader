@@ -36,13 +36,24 @@ emit_asset() {
   local name="$2"
   local path="${dist_dir}/${name}"
   if [[ ! -f "${path}" ]]; then
-    echo "skip missing asset ${name}" >&2
+    echo "required updater asset is missing: ${name}" >&2
     return 1
   fi
   local size
   size="$(wc -c < "${path}" | tr -d ' ')"
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size == 0 )); then
+    echo "updater asset is empty or has an invalid size: ${name}" >&2
+    return 1
+  fi
   local sha
-  sha="$(hash_for "${name}")"
+  if ! sha="$(hash_for "${name}")"; then
+    echo "checksum is missing for updater asset: ${name}" >&2
+    return 1
+  fi
+  if [[ ! "${sha}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "checksum is not a SHA-256 digest for updater asset: ${name}" >&2
+    return 1
+  fi
   printf '    "%s": {\n' "${key}"
   printf '      "name": "%s",\n' "${name}"
   printf '      "size": %s,\n' "${size}"
@@ -54,23 +65,10 @@ emit_asset() {
 }
 
 assets=()
-if asset="$(emit_asset "windows-x86_64-setup" "panda-reader-${version}-windows-x86_64-setup.exe")"; then
-  assets+=("${asset}")
-fi
-if asset="$(emit_asset "macos-arm64-zip" "panda-reader-${version}-macos-arm64.zip")"; then
-  assets+=("${asset}")
-fi
-if asset="$(emit_asset "macos-x86_64-zip" "panda-reader-${version}-macos-x86_64.zip")"; then
-  assets+=("${asset}")
-fi
-if asset="$(emit_asset "linux-x86_64-appimage" "panda-reader-${version}-linux-x86_64.AppImage")"; then
-  assets+=("${asset}")
-fi
-
-if [[ ${#assets[@]} -eq 0 ]]; then
-  echo "no updater assets found in ${dist_dir}" >&2
-  exit 1
-fi
+assets+=("$(emit_asset "windows-x86_64-setup" "panda-reader-${version}-windows-x86_64-setup.exe")")
+assets+=("$(emit_asset "macos-arm64-zip" "panda-reader-${version}-macos-arm64.zip")")
+assets+=("$(emit_asset "macos-x86_64-zip" "panda-reader-${version}-macos-x86_64.zip")")
+assets+=("$(emit_asset "linux-x86_64-appimage" "panda-reader-${version}-linux-x86_64.AppImage")")
 
 mkdir -p "$(dirname "${output}")"
 {
