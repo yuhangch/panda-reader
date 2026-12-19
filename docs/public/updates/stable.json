@@ -1,38 +1,38 @@
 {
-  "version": "0.2.14",
+  "version": "0.2.15",
   "channel": "stable",
-  "html_url": "https://github.com/yuhangch/panda-reader/releases/tag/v0.2.14",
+  "html_url": "https://github.com/yuhangch/panda-reader/releases/tag/v0.2.15",
   "assets": {
     "windows-x86_64-setup": {
-      "name": "panda-reader-0.2.14-windows-x86_64-setup.exe",
-      "size": 32827127,
-      "sha256": "e7ff78cf8ff72c69c27312bac449daae4ea0015768c5a9f6f8d91feb701136ed",
+      "name": "panda-reader-0.2.15-windows-x86_64-setup.exe",
+      "size": 33244937,
+      "sha256": "2552a31cc4e86e34f6b6c00cb6ca30d7087d1b143e40978a24bc77105a778f60",
       "urls": [
-        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.14/panda-reader-0.2.14-windows-x86_64-setup.exe"
+        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.15/panda-reader-0.2.15-windows-x86_64-setup.exe"
       ]
     },
     "macos-arm64-zip": {
-      "name": "panda-reader-0.2.14-macos-arm64.zip",
-      "size": 48067587,
-      "sha256": "bf9c5a56863ab577d27a57722b34bafcb73298f20614b0fd03c4237e0cbecb12",
+      "name": "panda-reader-0.2.15-macos-arm64.zip",
+      "size": 48076955,
+      "sha256": "84729057923645f77a19e6f1aec980e7c69ba65c9c232282e875628d3fb42f91",
       "urls": [
-        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.14/panda-reader-0.2.14-macos-arm64.zip"
+        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.15/panda-reader-0.2.15-macos-arm64.zip"
       ]
     },
     "macos-x86_64-zip": {
-      "name": "panda-reader-0.2.14-macos-x86_64.zip",
-      "size": 50285113,
-      "sha256": "487da6651188bcd3a0bd3cfb5af35ad13564675cc4bee2cdb3a99641d0158f9a",
+      "name": "panda-reader-0.2.15-macos-x86_64.zip",
+      "size": 50292247,
+      "sha256": "de167591317e338d27eaaa613d3e36b12af321553ff2312eeab4b88916ebf96e",
       "urls": [
-        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.14/panda-reader-0.2.14-macos-x86_64.zip"
+        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.15/panda-reader-0.2.15-macos-x86_64.zip"
       ]
     },
     "linux-x86_64-appimage": {
-      "name": "panda-reader-0.2.14-linux-x86_64.AppImage",
-      "size": 51100152,
-      "sha256": "b352cf1edada9028bfd7672837e19857bf680aa6f3292f9389b73b536a0fe569",
+      "name": "panda-reader-0.2.15-linux-x86_64.AppImage",
+      "size": 51096056,
+      "sha256": "670365d9eec44c258483c5a71f2fc09e7dac63573d2c0dcc6abd8fc3eb4db580",
       "urls": [
-        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.14/panda-reader-0.2.14-linux-x86_64.AppImage"
+        "https://github.com/yuhangch/panda-reader/releases/download/v0.2.15/panda-reader-0.2.15-linux-x86_64.AppImage"
       ]
     }
   }
