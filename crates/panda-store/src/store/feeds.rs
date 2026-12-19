@@ -54,13 +54,13 @@ impl Store {
             let changed_article_ids =
                 self.write_prepared_feed(url, feed, id, response.etag, response.modified)?;
             Ok(PersistedFeedUpdate {
-                feed_changed: true,
-                changed_article_ids,
+                feed_changed: changed_article_ids.is_some(),
+                changed_article_ids: changed_article_ids.unwrap_or_default(),
             })
         } else if let Some(id) = id {
             self.connection.execute(
-                "UPDATE feeds SET last_error=NULL WHERE id=?1 AND workspace=?2",
-                params![id, self.workspace],
+                "UPDATE feeds SET last_error=NULL WHERE id=?1 AND workspace=?2 AND feed_url=?3",
+                params![id, self.workspace, url],
             )?;
             Ok(PersistedFeedUpdate {
                 feed_changed: false,
@@ -71,10 +71,10 @@ impl Store {
         }
     }
 
-    pub fn set_feed_refresh_error(&self, id: i64, error: Option<&str>) -> anyhow::Result<()> {
+    pub fn set_feed_refresh_error(&self, id: i64, url: &str, error: &str) -> anyhow::Result<()> {
         self.connection.execute(
-            "UPDATE feeds SET last_error=?1 WHERE id=?2 AND workspace=?3",
-            params![error, id, self.workspace],
+            "UPDATE feeds SET last_error=?1 WHERE id=?2 AND workspace=?3 AND feed_url=?4",
+            params![error, id, self.workspace, url],
         )?;
         Ok(())
     }
@@ -98,26 +98,8 @@ impl Store {
         title: Option<String>,
         folder: Option<String>,
     ) -> anyhow::Result<bool> {
-        if self.has_feed_url(url)? {
-            return Ok(false);
-        }
-        let Some(feed) = fetched.parsed else {
-            return Ok(false);
-        };
-        self.save_feed(url, feed, None, fetched.etag, fetched.modified)?;
-        if let Some(folder) = folder.filter(|value| !value.trim().is_empty()) {
-            self.connection.execute(
-                "UPDATE feeds SET folder=?1 WHERE feed_url=?2 AND workspace=?3",
-                params![folder, url, self.workspace],
-            )?;
-        }
-        if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
-            self.connection.execute(
-                "UPDATE feeds SET title=?1 WHERE feed_url=?2 AND workspace=?3",
-                params![title, url, self.workspace],
-            )?;
-        }
-        Ok(true)
+        let prepared = Self::prepare_fetched_feed(url, fetched)?;
+        self.persist_imported_feed_response(url, prepared, title, folder)
     }
 
     pub fn persist_imported_feed_response(
@@ -130,24 +112,15 @@ impl Store {
         if self.has_feed_url(url)? {
             return Ok(false);
         }
-        let Some(feed) = response.parsed else {
+        let Some(mut feed) = response.parsed else {
             return Ok(false);
         };
+        // Keep the OPML label as a user override so a later refresh can update
+        // the publisher's title without replacing the imported label.
+        feed.custom_title = title.filter(|value| !value.trim().is_empty());
+        feed.folder = folder.filter(|value| !value.trim().is_empty());
         self.write_prepared_feed(url, feed, None, response.etag, response.modified)
-            .map(|_| ())?;
-        if let Some(folder) = folder.filter(|value| !value.trim().is_empty()) {
-            self.connection.execute(
-                "UPDATE feeds SET folder=?1 WHERE feed_url=?2 AND workspace=?3",
-                params![folder, url, self.workspace],
-            )?;
-        }
-        if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
-            self.connection.execute(
-                "UPDATE feeds SET title=?1 WHERE feed_url=?2 AND workspace=?3",
-                params![title, url, self.workspace],
-            )?;
-        }
-        Ok(true)
+            .map(|inserted| inserted.is_some())
     }
 
     pub fn update_feed(
@@ -168,6 +141,9 @@ impl Store {
             .map(str::to_owned);
         self.connection.execute(
             "UPDATE feeds SET custom_title=?1, folder=?2, feed_url=?3, auto_translate_titles=?4,
+                etag=CASE WHEN feed_url IS NOT ?3 THEN NULL ELSE etag END,
+                last_modified=CASE WHEN feed_url IS NOT ?3 THEN NULL ELSE last_modified END,
+                last_error=CASE WHEN feed_url IS NOT ?3 THEN NULL ELSE last_error END,
                 auto_translate_titles_after_article_id=CASE
                     WHEN ?4=1 AND auto_translate_titles=0 THEN COALESCE((SELECT MAX(id) FROM articles WHERE feed_id=feeds.id),0)
                     WHEN ?4=0 THEN NULL ELSE auto_translate_titles_after_article_id END
@@ -257,19 +233,28 @@ impl Store {
     }
 
     pub fn remove_feed(&mut self, feed_id: i64) -> anyhow::Result<()> {
-        self.clear_pending_for_feed(feed_id)?;
-        self.connection.execute(
-            "DELETE FROM feeds WHERE id=?1 AND workspace=?2",
-            params![feed_id, self.workspace],
-        )?;
+        let transaction = self.connection.transaction()?;
+        Self::delete_feed(&transaction, &self.workspace, feed_id)?;
+        transaction.commit()?;
         Ok(())
     }
 
-    pub(super) fn clear_pending_for_feed(&self, feed_id: i64) -> anyhow::Result<()> {
-        self.connection.execute(
+    pub(super) fn delete_feed(
+        transaction: &rusqlite::Transaction<'_>,
+        workspace: &str,
+        feed_id: i64,
+    ) -> anyhow::Result<()> {
+        // Scope both the feed and its queued marks. Different providers can
+        // reuse remote article IDs even though their local feed IDs differ.
+        transaction.execute(
             "DELETE FROM pending_remote_marks WHERE workspace=?1 AND remote_id IN
-             (SELECT remote_id FROM articles WHERE feed_id=?2 AND remote_id IS NOT NULL)",
-            params![self.workspace, feed_id],
+             (SELECT a.remote_id FROM articles a JOIN feeds f ON f.id=a.feed_id
+              WHERE f.workspace=?1 AND f.id=?2 AND a.remote_id IS NOT NULL)",
+            params![workspace, feed_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM feeds WHERE id=?1 AND workspace=?2",
+            params![feed_id, workspace],
         )?;
         Ok(())
     }
@@ -387,28 +372,37 @@ impl Store {
         existing_id: Option<i64>,
         etag: Option<String>,
         modified: Option<String>,
-    ) -> anyhow::Result<Vec<i64>> {
+    ) -> anyhow::Result<Option<Vec<i64>>> {
         let PreparedFeed {
             title,
+            custom_title,
+            folder,
             site_url,
             articles,
         } = feed;
+        // Commit validators only after articles and their search index are saved.
+        let transaction = self.connection.transaction()?;
         let id = if let Some(id) = existing_id {
-            self.connection.execute("UPDATE feeds SET title=?1,site_url=COALESCE(?2,site_url),etag=COALESCE(?3,etag),last_modified=COALESCE(?4,last_modified),last_error=NULL WHERE id=?5 AND workspace=?6", params![title,site_url,etag,modified,id,self.workspace])?;
+            let updated = transaction.execute(
+                "UPDATE feeds SET title=?1,site_url=COALESCE(?2,site_url),etag=?3,last_modified=?4,last_error=NULL
+                 WHERE id=?5 AND workspace=?6 AND feed_url=?7",
+                params![title, site_url, etag, modified, id, self.workspace, url],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
             id
         } else {
-            self.connection.execute("INSERT INTO feeds(feed_url,title,site_url,etag,last_modified,workspace) VALUES(?1,?2,?3,?4,?5,?6)", params![url,title,site_url,etag,modified,self.workspace])?;
-            self.connection.last_insert_rowid()
+            transaction.execute(
+                "INSERT INTO feeds(feed_url,title,site_url,etag,last_modified,workspace,custom_title,folder)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![url,title,site_url,etag,modified,self.workspace,custom_title,folder],
+            )?;
+            transaction.last_insert_rowid()
         };
         let mut changed_article_ids = Vec::new();
-        let mut entries = articles.into_iter().peekable();
-        while entries.peek().is_some() {
-            let transaction = self.connection.transaction()?;
-            for _ in 0..100 {
-                let Some((parsed, compressed_source, source_revision)) = entries.next() else {
-                    break;
-                };
-                transaction.execute(
+        for (parsed, compressed_source, source_revision) in articles {
+            transaction.execute(
                     "INSERT INTO articles(feed_id,guid,title,url,author,published_at,snippet,content_html,source_html,source_revision)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
                  ON CONFLICT(feed_id,guid) DO UPDATE SET title=excluded.title,url=excluded.url,author=excluded.author,
@@ -424,19 +418,18 @@ impl Store {
                     OR (excluded.source_html IS NOT NULL AND excluded.source_html<>X'' AND articles.source_html IS NOT excluded.source_html)",
                     params![id,parsed.guid,parsed.title,parsed.url,parsed.author,parsed.published_at,parsed.snippet,parsed.content_html,compressed_source,source_revision],
                 )?;
-                let article_id: i64 = transaction.query_row(
-                    "SELECT id FROM articles WHERE feed_id=?1 AND guid=?2",
-                    params![id, parsed.guid],
-                    |row| row.get(0),
-                )?;
-                if transaction.changes() > 0 {
-                    sync_article_fts(&transaction, article_id)?;
-                    changed_article_ids.push(article_id);
-                }
+            let article_id: i64 = transaction.query_row(
+                "SELECT id FROM articles WHERE feed_id=?1 AND guid=?2",
+                params![id, parsed.guid],
+                |row| row.get(0),
+            )?;
+            if transaction.changes() > 0 {
+                sync_article_fts(&transaction, article_id)?;
+                changed_article_ids.push(article_id);
             }
-            transaction.commit()?;
         }
-        Ok(changed_article_ids)
+        transaction.commit()?;
+        Ok(Some(changed_article_ids))
     }
 }
 

@@ -1,13 +1,23 @@
 use anyhow::{Context as _, bail};
 use reqwest::{Client, Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{path::Path, time::Duration};
+use std::path::Path;
+#[cfg(test)]
+use std::time::Duration;
 use url::Url;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+pub mod provider_http;
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Connection {
     pub endpoint: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connection").finish_non_exhaustive()
+    }
 }
 
 impl Connection {
@@ -129,10 +139,7 @@ pub struct EntryPage {
 
 impl Miniflux {
     pub fn new(connection: Connection) -> anyhow::Result<Self> {
-        let client = Client::builder()
-            .user_agent("PandaReader/0.1")
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = provider_http::client()?;
         Ok(Self { connection, client })
     }
 
@@ -151,7 +158,7 @@ impl Miniflux {
 
     async fn json<T: DeserializeOwned>(&self, request: RequestBuilder) -> anyhow::Result<T> {
         let response = request.send().await?.error_for_status()?;
-        Ok(response.json().await?)
+        provider_http::json(response).await
     }
 
     async fn empty(&self, request: RequestBuilder) -> anyhow::Result<()> {

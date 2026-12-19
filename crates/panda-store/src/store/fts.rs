@@ -3,7 +3,8 @@ use super::*;
 pub(super) fn sync_article_fts(connection: &Connection, article_id: i64) -> anyhow::Result<()> {
     let article = connection
         .query_row(
-            "SELECT title,author,content_html,processed_html,translated_html FROM articles WHERE id=?1",
+            "SELECT title,author,COALESCE(processed_html,extracted_html,content_html),translated_html
+             FROM articles WHERE id=?1",
             [article_id],
             |row| {
                 Ok((
@@ -11,16 +12,14 @@ pub(super) fn sync_article_fts(connection: &Connection, article_id: i64) -> anyh
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((title, author, content_html, canonical_html, translated_html)) = article else {
+    let Some((title, author, source_html, translated_html)) = article else {
         connection.execute("DELETE FROM article_fts WHERE rowid=?1", [article_id])?;
         return Ok(());
     };
-    let source_html = canonical_html.unwrap_or(content_html);
     let content_text = plain_text(&source_html);
     let translated_text = translated_html
         .as_deref()

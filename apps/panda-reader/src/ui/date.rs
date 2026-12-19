@@ -1,5 +1,5 @@
 use crate::app::preferences::Language;
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 
 pub(crate) fn format_published_at(value: &str, language: Language, full: bool) -> Option<String> {
     let (date_time_format, date_format) = match (language, full) {
@@ -17,7 +17,12 @@ pub(crate) fn format_published_at(value: &str, language: Language, full: bool) -
         (Language::German, true) => ("%d.%m.%Y %H:%M", "%d.%m.%Y"),
     };
     if let Ok(date_time) = DateTime::parse_from_rfc3339(value) {
-        return Some(date_time.format(date_time_format).to_string());
+        return Some(
+            date_time
+                .with_timezone(&Local)
+                .format(date_time_format)
+                .to_string(),
+        );
     }
 
     for format in [

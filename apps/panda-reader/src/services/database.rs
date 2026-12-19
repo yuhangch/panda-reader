@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 type WriteJob = Box<dyn FnOnce(&mut Store) + Send + 'static>;
+const FOREGROUND_WRITE_QUOTA: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct DbWriter {
@@ -34,11 +35,26 @@ impl DbWriter {
                         return;
                     }
                 };
+                let mut foreground_writes = 0;
                 loop {
+                    // Continuous sync writes should leave room for one index batch
+                    // without letting index work dominate the interactive queue.
+                    if foreground_writes >= FOREGROUND_WRITE_QUOTA
+                        && let Ok(job) = low_priority_receiver.try_recv()
+                    {
+                        job(&mut store);
+                        foreground_writes = 0;
+                    }
                     match receiver.recv_timeout(Duration::from_millis(20)) {
-                        Ok(job) => job(&mut store),
+                        Ok(job) => {
+                            job(&mut store);
+                            foreground_writes = (foreground_writes + 1).min(FOREGROUND_WRITE_QUOTA);
+                        }
                         Err(RecvTimeoutError::Timeout) => match low_priority_receiver.try_recv() {
-                            Ok(job) => job(&mut store),
+                            Ok(job) => {
+                                job(&mut store);
+                                foreground_writes = 0;
+                            }
                             Err(TryRecvError::Empty) => {}
                             Err(TryRecvError::Disconnected) => break,
                         },
@@ -102,6 +118,41 @@ impl DbWriter {
             .map_err(|_| "database writer is unavailable".to_owned())
     }
 
+    /// Submit from the command dispatcher so local mutations reach SQLite in
+    /// command order without waiting for a general worker or a full queue.
+    pub(super) fn submit_ordered<T: Send + 'static>(
+        &self,
+        workspace: String,
+        reply: tokio::sync::oneshot::Sender<Result<T, String>>,
+        operation: impl FnOnce(&mut Store) -> anyhow::Result<T> + Send + 'static,
+    ) {
+        let reply = std::sync::Arc::new(std::sync::Mutex::new(Some(reply)));
+        let task_reply = reply.clone();
+        let task: WriteJob = Box::new(move |store| {
+            store.set_workspace(&workspace);
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| operation(store)))
+                .map_err(|_| anyhow::anyhow!("database write operation panicked"))
+                .and_then(|result| result)
+                .map_err(|error| format!("{error:#}"));
+            if let Some(reply) = task_reply
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .take()
+            {
+                let _ = reply.send(result);
+            }
+        });
+        if let Err(error) = self.sender.try_send(task) {
+            let message = match error {
+                mpsc::TrySendError::Full(_) => "Database write queue is full; try again shortly",
+                mpsc::TrySendError::Disconnected(_) => "Database writer is unavailable",
+            };
+            if let Some(reply) = reply.lock().unwrap_or_else(|err| err.into_inner()).take() {
+                let _ = reply.send(Err(message.into()));
+            }
+        }
+    }
+
     pub fn write_low_priority<T: Send + 'static>(
         &self,
         workspace: String,
@@ -131,6 +182,43 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn background_index_write_runs_before_foreground_queue_drains() {
+        let directory = tempfile::tempdir().unwrap();
+        let writer = DbWriter::start(directory.path().join("library.sqlite3")).unwrap();
+        let (release, blocked) = mpsc::channel();
+        writer
+            .enqueue("local".into(), move |_| {
+                blocked.recv()?;
+                Ok(())
+            })
+            .unwrap();
+
+        let processed = Arc::new(AtomicUsize::new(0));
+        for _ in 0..FOREGROUND_WRITE_QUOTA * 2 {
+            let processed = processed.clone();
+            writer
+                .enqueue("local".into(), move |_| {
+                    processed.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let (observed, result) = mpsc::channel();
+        writer
+            .low_priority_sender
+            .send(Box::new(move |_| {
+                let _ = observed.send(processed.load(Ordering::SeqCst));
+            }))
+            .unwrap();
+        release.send(()).unwrap();
+
+        assert_eq!(
+            result.recv_timeout(Duration::from_secs(5)).unwrap(),
+            FOREGROUND_WRITE_QUOTA - 1
+        );
+    }
 
     #[test]
     fn serializes_concurrent_mutations_on_its_single_connection() {

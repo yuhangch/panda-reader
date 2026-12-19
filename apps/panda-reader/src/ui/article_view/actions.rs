@@ -187,6 +187,7 @@ impl ReaderWindow {
         // Optimistic list update — avoid a full snapshot round-trip.
         let newly_read_feed = self.update_article_list(cx, |list, _| {
             list.selected_article = Some(id);
+            list.pending_navigation = None;
             if let Some(summary) = Arc::make_mut(&mut list.articles)
                 .iter_mut()
                 .find(|article| article.id == id)
@@ -294,7 +295,7 @@ impl ReaderWindow {
         .detach();
     }
 
-    fn save_current_reading_progress(&self, cx: &App) {
+    pub(in crate::ui) fn save_current_reading_progress(&self, cx: &App) {
         if !self.preferences.remember_reading_position {
             return;
         }
@@ -874,8 +875,11 @@ impl ReaderWindow {
 
 impl ReaderWindow {
     pub(in crate::ui) fn mark_all_read(&mut self, cx: &mut Context<Self>) {
-        let (reply, response) = oneshot::channel();
         let list = self.list.read(cx);
+        if list.is_loading {
+            return;
+        }
+        let (reply, response) = oneshot::channel();
         self.services.send(Command::MarkAllRead {
             scope: list.scope.clone(),
             search: list.search.clone(),

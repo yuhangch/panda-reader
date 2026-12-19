@@ -637,21 +637,18 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Checking for updates…", "Suche nach Updates…"),
     ("Check now", "Jetzt suchen"),
-    (
-        "Clean old update downloads",
-        "Alte Update-Downloads löschen",
-    ),
+    ("Clear update downloads", "Update-Downloads löschen"),
     (
         "Wait for the update download to finish",
         "Warten Sie, bis der Update-Download abgeschlossen ist",
     ),
     (
-        "No old update downloads to remove",
-        "Keine alten Update-Downloads zum Löschen",
+        "No downloaded update packages to remove",
+        "Keine heruntergeladenen Update-Pakete zum Löschen",
     ),
     (
-        "Removed {} old update download(s)",
-        "{} alte Update-Downloads gelöscht",
+        "Removed {} downloaded update package(s)",
+        "{} heruntergeladene Update-Pakete gelöscht",
     ),
     ("Update and restart", "Aktualisieren und neu starten"),
     ("Next launch", "Beim nächsten Start"),
@@ -663,6 +660,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
 ];
 
 pub(super) const ERROR_TABLE: &[(&str, &str)] = &[
+    ("OPML import incomplete", "OPML-Import unvollständig"),
+    ("OPML file exceeds 8 MiB", "OPML-Datei überschreitet 8 MiB"),
+    (
+        "Could not sync reading state",
+        "Lesestatus konnte nicht synchronisiert werden",
+    ),
+    (
+        "Sync the connected provider account before changing cached subscriptions or article state",
+        "Synchronisieren Sie zuerst das verbundene Konto, bevor Sie gespeicherte Abonnements oder Artikelstatus ändern",
+    ),
     ("Background service stopped", "Hintergrunddienst gestoppt"),
     ("Invalid Miniflux URL", "Ungültige Miniflux-URL"),
     (

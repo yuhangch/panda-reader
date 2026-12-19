@@ -173,7 +173,7 @@ pub enum Command {
         reply: oneshot::Sender<Result<Vec<panda_core::TranslationUsage>, String>>,
     },
     ImportOpml {
-        content: String,
+        file: std::path::PathBuf,
         reply: oneshot::Sender<Result<usize, String>>,
     },
     ExportOpml {

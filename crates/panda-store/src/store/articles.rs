@@ -7,7 +7,9 @@ impl Store {
             MarkField::Starred => "is_starred",
             MarkField::Later => "read_later",
         };
-        let changed = self.connection.execute(
+        // Keep the visible state and its queued provider write atomic.
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = transaction.execute(
             &format!(
                 "UPDATE articles SET {column}=?1 WHERE id=?2 AND {column} IS NOT ?1
                 AND EXISTS(SELECT 1 FROM feeds f WHERE f.id=articles.feed_id AND f.workspace=?3)"
@@ -18,12 +20,13 @@ impl Store {
             && !matches!(field, MarkField::Later)
             && let Some(remote_id) = self.remote_entry_id(id)?
         {
-            self.connection.execute(
+            transaction.execute(
                 "INSERT INTO pending_remote_marks(workspace,remote_id,field,value,revision) VALUES(?1,?2,?3,?4,1)
                  ON CONFLICT(workspace,remote_id,field) DO UPDATE SET value=excluded.value,revision=pending_remote_marks.revision+1",
                 params![self.workspace, remote_id, column, value],
             )?;
         }
+        transaction.commit()?;
         Ok(changed)
     }
 

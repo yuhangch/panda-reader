@@ -216,18 +216,18 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Version {} is available.", "版本 {} 已发布。"),
     ("Update check failed:", "检查更新失败："),
     ("Check now", "立即检查"),
-    ("Clean old update downloads", "清理旧更新安装包"),
+    ("Clear update downloads", "清理更新下载文件"),
     (
         "Wait for the update download to finish",
         "请等待更新下载完成后再清理",
     ),
     (
-        "No old update downloads to remove",
-        "没有可清理的旧更新安装包",
+        "No downloaded update packages to remove",
+        "没有可清理的更新安装包",
     ),
     (
-        "Removed {} old update download(s)",
-        "已清理 {} 个旧更新安装包",
+        "Removed {} downloaded update package(s)",
+        "已清理 {} 个更新安装包",
     ),
     ("Update and restart", "更新并重启"),
     ("Next launch", "下次启动"),
@@ -666,6 +666,13 @@ pub(super) const TABLE: &[(&str, &str)] = &[
 ];
 
 pub(super) const ERROR_TABLE: &[(&str, &str)] = &[
+    ("OPML import incomplete", "OPML 导入未全部完成"),
+    ("OPML file exceeds 8 MiB", "OPML 文件超过 8 MiB"),
+    ("Could not sync reading state", "无法同步阅读状态"),
+    (
+        "Sync the connected provider account before changing cached subscriptions or article state",
+        "请先同步当前连接的账号，再修改缓存中的订阅或文章状态",
+    ),
     (
         "Translation response truncated at the output-token limit",
         "译文达到输出 token 上限；成功段落已保存，可重试续传",

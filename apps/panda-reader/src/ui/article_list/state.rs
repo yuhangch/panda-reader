@@ -15,6 +15,7 @@ pub(in crate::ui) struct ArticleList {
     pub(in crate::ui) search: String,
     pub(in crate::ui) search_revision: u64,
     pub(in crate::ui) snapshot_revision: u64,
+    pub(in crate::ui) snapshot_pending: bool,
     pub(in crate::ui) is_loading: bool,
     pub(in crate::ui) is_loading_more: bool,
     pub(in crate::ui) pending_navigation: Option<(isize, bool, usize)>,
@@ -48,9 +49,23 @@ impl ArticleList {
             vec![
                 cx.subscribe_in(&search_input, window, move |this, _, event, _, cx| {
                     if matches!(event, InputEvent::Change) {
-                        this.search = search_for_events.read(cx).value().to_string();
+                        let search = search_for_events.read(cx).value().to_string();
+                        if this.search == search {
+                            return;
+                        }
+                        this.search = search;
                         this.search_revision = this.search_revision.wrapping_add(1);
+                        // Invalidate the old query immediately, before the
+                        // debounced replacement is sent to the service.
+                        this.snapshot_revision = this.snapshot_revision.wrapping_add(1);
+                        this.snapshot_pending = true;
+                        this.articles = Arc::new(Vec::new());
+                        this.has_more = false;
+                        this.is_loading = true;
+                        this.is_loading_more = false;
+                        this.pending_navigation = None;
                         cx.emit(ArticleListEvent::SearchChanged);
+                        cx.notify();
                     }
                 }),
             ];
@@ -63,6 +78,7 @@ impl ArticleList {
             search: String::new(),
             search_revision: 0,
             snapshot_revision: 0,
+            snapshot_pending: true,
             is_loading: true,
             is_loading_more: false,
             pending_navigation: None,

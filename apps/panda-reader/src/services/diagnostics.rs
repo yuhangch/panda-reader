@@ -131,16 +131,22 @@ pub(crate) fn redact_diagnostic_message(message: &str) -> String {
         let token = &rest[start..end];
         let trimmed_token = token.trim_end_matches(['.', ',', ';', ')', ']', '}']);
         let (candidate, suffix) = token.split_at(trimmed_token.len());
-        if let Ok(mut url) = url::Url::parse(candidate) {
+        let parsed = url::Url::parse(candidate)
+            .map(|url| (url, suffix))
+            // A closing bracket may be part of an IPv6 host.
+            .or_else(|_| url::Url::parse(token).map(|url| (url, "")));
+        if let Ok((mut url, suffix)) = parsed {
             let _ = url.set_username("");
             let _ = url.set_password(None);
             url.set_query(None);
             url.set_fragment(None);
             output.push_str(url.as_str());
+            output.push_str(suffix);
         } else {
-            output.push_str(candidate);
+            // A malformed URL can still contain credentials or a token.
+            output.push_str("[invalid URL]");
+            output.push_str(suffix);
         }
-        output.push_str(suffix);
         rest = &rest[end..];
     }
     output.push_str(rest);
@@ -148,8 +154,15 @@ pub(crate) fn redact_diagnostic_message(message: &str) -> String {
 }
 
 fn find_url_start(value: &str) -> Option<(usize, usize)> {
-    let http = value.find("http://").map(|index| (index, 7));
-    let https = value.find("https://").map(|index| (index, 8));
+    let bytes = value.as_bytes();
+    let http = bytes
+        .windows(7)
+        .position(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+        .map(|index| (index, 7));
+    let https = bytes
+        .windows(8)
+        .position(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+        .map(|index| (index, 8));
     match (http, https) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (Some(found), None) | (None, Some(found)) => Some(found),
@@ -220,6 +233,16 @@ mod tests {
         );
         assert!(!redacted.contains("secret"));
         assert!(!redacted.contains("token"));
+    }
+
+    #[test]
+    fn log_redacts_mixed_case_and_malformed_urls() {
+        let message =
+            "无法连接 HTTPS://reader:secret@example.com/api?token=abc and HTTP://[bad]?token=def";
+        assert_eq!(
+            redact_diagnostic_message(message),
+            "无法连接 https://example.com/api and [invalid URL]"
+        );
     }
 
     #[test]

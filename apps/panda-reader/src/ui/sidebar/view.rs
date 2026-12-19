@@ -349,9 +349,6 @@ impl Sidebar {
                 .or_default()
                 .push(index);
         }
-        for feeds in folders.values_mut() {
-            feeds.sort_by_cached_key(|index| all_feeds[*index].title.to_lowercase());
-        }
         let mut folder_names = folders
             .keys()
             .filter(|name| !name.is_empty())

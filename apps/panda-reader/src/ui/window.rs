@@ -253,6 +253,22 @@ impl ReaderWindow {
         view.pane_subscriptions.push(reader_menu_events);
         view.subscribe_palette_input(window, cx);
         view.load_snapshot(cx);
+        let mut search_index_complete = view.services.search_index_complete();
+        cx.spawn(async move |this, cx| {
+            if search_index_complete
+                .wait_for(|complete| *complete)
+                .await
+                .is_ok()
+            {
+                let _ = this.update(cx, |this, cx| {
+                    // A search started during backfill may have seen only part of the library.
+                    if !this.list.read(cx).search.trim().is_empty() {
+                        this.load_snapshot(cx);
+                    }
+                });
+            }
+        })
+        .detach();
         view.load_title_translation_usage(cx);
         if view.preferences.check_for_updates {
             updater::start_check(data_dir.clone(), update_events.clone());

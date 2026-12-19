@@ -247,9 +247,11 @@ impl ReaderWindow {
             else {
                 return;
             };
-            let content = String::from_utf8_lossy(&file.read().await).into_owned();
             let (reply, response) = oneshot::channel();
-            services.send(Command::ImportOpml { content, reply });
+            services.send(Command::ImportOpml {
+                file: file.path().to_owned(),
+                reply,
+            });
             let result = response
                 .await
                 .unwrap_or_else(|_| Err("Background service stopped".to_string()));
@@ -286,7 +288,12 @@ impl ReaderWindow {
                         .save_file()
                         .await
                     {
-                        match file.write(content.as_bytes()).await {
+                        let path = file.path().to_owned();
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { crate::services::write_opml_file(&path, &content) })
+                            .await;
+                        match result {
                             Ok(()) => {
                                 let _ = weak.update(cx, |this, cx| {
                                     this.set_flash(this.t("OPML exported"), cx);
@@ -335,10 +342,10 @@ impl ReaderWindow {
                 match result {
                     Ok(_) => {
                         this.record_refresh_success(this.t("Feed refreshed"), cx);
-                        this.load_snapshot(cx);
                     }
                     Err(error) => this.set_error(error),
                 }
+                this.load_snapshot(cx);
                 cx.notify();
             });
         })

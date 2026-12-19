@@ -164,8 +164,8 @@ pub(super) fn handle(command: Command, workspace: String, state: &WorkerState) {
         Command::ResetTitleTranslationCutoffs { reply } => {
             super::subscriptions::reset_title_translation_cutoffs(workspace.clone(), reply, state)
         }
-        Command::ImportOpml { content, reply } => {
-            super::subscriptions::import_opml(workspace.clone(), content, reply, state)
+        Command::ImportOpml { file, reply } => {
+            super::subscriptions::import_opml(workspace.clone(), file, reply, state)
         }
         Command::ExportOpml { reply } => {
             super::subscriptions::export_opml(workspace.clone(), reply, state)

@@ -197,10 +197,11 @@ impl Store {
     }
 
     pub fn persist_extraction(&self, prepared: PreparedExtraction) -> anyhow::Result<bool> {
-        let changed = self.connection.execute(
+        let transaction = self.connection.unchecked_transaction()?;
+        let changed = transaction.execute(
             "UPDATE articles SET url=?1,source_page_html=?2,source_page_url=?3,source_page_content_type=?4,
                 extracted_html=?5, extraction_pipeline_hash=?6,
-                processed_html=NULL, processed_source_hash=NULL, processed_pipeline_hash=NULL,
+                processed_html=NULL, processed_source_hash=NULL, processed_pipeline_hash=NULL, processed_identity_hash=NULL,
                 translated_html=NULL, translated_title=NULL, translated_lang=NULL, translation_source_hash=NULL,
                 content_revision=content_revision+1 WHERE id=?7 AND content_revision=?8
                 AND EXISTS(SELECT 1 FROM feeds f WHERE f.id=articles.feed_id AND f.workspace=?9)",
@@ -211,7 +212,8 @@ impl Store {
         if changed == 0 {
             return Ok(false);
         }
-        sync_article_fts(&self.connection, prepared.article_id)?;
+        sync_article_fts(&transaction, prepared.article_id)?;
+        transaction.commit()?;
         Ok(true)
     }
 }

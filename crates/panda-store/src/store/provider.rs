@@ -314,6 +314,7 @@ impl Store {
         feeds: &[RemoteFeed],
         kind: ProviderKind,
     ) -> anyhow::Result<HashMap<i64, i64>> {
+        let transaction = self.connection.transaction()?;
         let mut seen = HashSet::new();
         for feed in feeds {
             seen.insert(feed.id);
@@ -326,7 +327,7 @@ impl Store {
                 .category
                 .as_ref()
                 .map(|category| category.title.as_str());
-            self.connection.execute(
+            transaction.execute(
                 "UPDATE articles SET auto_translated_title=NULL,auto_translated_title_lang=NULL,auto_translated_title_source_hash=NULL
                  WHERE feed_id IN (
                     SELECT id FROM feeds WHERE remote_id=?1 AND workspace=?2
@@ -334,7 +335,7 @@ impl Store {
                  )",
                 params![feed.id, self.workspace, language],
             )?;
-            let updated = self.connection.execute(
+            let updated = transaction.execute(
                 "UPDATE feeds SET feed_url=?1,title=?2,site_url=?3,folder=?4,source=?5,language=?6
                  WHERE remote_id=?7 AND workspace=?8",
                 params![
@@ -349,7 +350,7 @@ impl Store {
                 ],
             )?;
             if updated == 0 {
-                self.connection.execute(
+                transaction.execute(
                     "INSERT INTO feeds(feed_url,title,site_url,folder,source,remote_id,workspace,language)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
                  ON CONFLICT(workspace,feed_url) DO UPDATE SET
@@ -369,8 +370,7 @@ impl Store {
             }
         }
         let existing = {
-            let mut statement = self
-                .connection
+            let mut statement = transaction
                 .prepare("SELECT id,remote_id FROM feeds WHERE source=?1 AND workspace=?2")?;
             statement
                 .query_map(params![kind.key(), self.workspace], |row| {
@@ -383,13 +383,10 @@ impl Store {
             if seen.contains(&remote_id) {
                 result.insert(remote_id, local_id);
             } else {
-                self.clear_pending_for_feed(local_id)?;
-                self.connection.execute(
-                    "DELETE FROM feeds WHERE id=?1 AND workspace=?2",
-                    params![local_id, self.workspace],
-                )?;
+                Self::delete_feed(&transaction, &self.workspace, local_id)?;
             }
         }
+        transaction.commit()?;
         Ok(result)
     }
 
@@ -481,13 +478,29 @@ impl Store {
                         "DELETE FROM articles WHERE remote_id=?1 AND feed_id=?2",
                         params![entry.id, feed_id],
                     )?;
+                    transaction.execute(
+                        "DELETE FROM pending_remote_marks WHERE workspace=?1 AND remote_id=?2",
+                        params![self.workspace, entry.id],
+                    )?;
                     if let Some(article_id) = existing_id {
                         changed_article_ids.push(article_id);
                     }
                     continue;
                 }
                 let remote_hash = &prepared.remote_hash;
-                let is_read = entry.status == "read";
+                // A user can mark this article after the sync pushed its queue
+                // but before this page arrives. Keep the pending local intent.
+                let (pending_read, pending_starred): (Option<bool>, Option<bool>) = transaction
+                    .prepare_cached(
+                        "SELECT MAX(CASE WHEN field='is_read' THEN value END),
+                                MAX(CASE WHEN field='is_starred' THEN value END)
+                         FROM pending_remote_marks WHERE workspace=?1 AND remote_id=?2",
+                    )?
+                    .query_row(params![self.workspace, entry.id], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?;
+                let is_read = pending_read.unwrap_or(entry.status == "read");
+                let is_starred = pending_starred.unwrap_or(entry.starred);
                 let existing: Option<(
                     i64,
                     Option<String>,
@@ -531,7 +544,7 @@ impl Store {
                     let content_changed = stored_hash.as_deref() != Some(remote_hash.as_str());
                     let title_changed = old_title != entry.title;
                     let author_changed = old_author != entry.author;
-                    let status_changed = old_is_read != is_read || old_is_starred != entry.starred;
+                    let status_changed = old_is_read != is_read || old_is_starred != is_starred;
                     let changed = content_changed
                         || title_changed
                         || old_url != entry.url
@@ -565,7 +578,7 @@ impl Store {
                                 prepared.compressed_source,
                                 remote_hash,
                                 is_read,
-                                entry.starred,
+                                is_starred,
                                 article_id,
                             ],
                         )?;
@@ -581,7 +594,7 @@ impl Store {
                                 entry.author,
                                 entry.published_at,
                                 is_read,
-                                entry.starred,
+                                is_starred,
                                 article_id,
                             ],
                         )?;
@@ -609,7 +622,7 @@ impl Store {
                             prepared.html,
                             prepared.compressed_source,
                             is_read,
-                            entry.starred,
+                            is_starred,
                             entry.id,
                             remote_hash,
                         ],

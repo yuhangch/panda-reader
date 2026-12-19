@@ -647,20 +647,20 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Checking for updates…", "Recherche des mises à jour…"),
     ("Check now", "Vérifier maintenant"),
     (
-        "Clean old update downloads",
-        "Supprimer les anciens téléchargements",
+        "Clear update downloads",
+        "Effacer les téléchargements de mise à jour",
     ),
     (
         "Wait for the update download to finish",
         "Attendez la fin du téléchargement de la mise à jour",
     ),
     (
-        "No old update downloads to remove",
-        "Aucun ancien téléchargement à supprimer",
+        "No downloaded update packages to remove",
+        "Aucun téléchargement de mise à jour à supprimer",
     ),
     (
-        "Removed {} old update download(s)",
-        "{} ancien(s) téléchargement(s) supprimé(s)",
+        "Removed {} downloaded update package(s)",
+        "{} téléchargement(s) de mise à jour supprimé(s)",
     ),
     ("Update and restart", "Mettre à jour et redémarrer"),
     ("Next launch", "Au prochain démarrage"),
@@ -672,6 +672,16 @@ pub(super) const TABLE: &[(&str, &str)] = &[
 ];
 
 pub(super) const ERROR_TABLE: &[(&str, &str)] = &[
+    ("OPML import incomplete", "Import OPML incomplet"),
+    ("OPML file exceeds 8 MiB", "Le fichier OPML dépasse 8 Mio"),
+    (
+        "Could not sync reading state",
+        "Impossible de synchroniser l’état de lecture",
+    ),
+    (
+        "Sync the connected provider account before changing cached subscriptions or article state",
+        "Synchronisez le compte connecté avant de modifier les abonnements ou l’état des articles en cache",
+    ),
     (
         "Background service stopped",
         "Service d’arrière-plan arrêté",

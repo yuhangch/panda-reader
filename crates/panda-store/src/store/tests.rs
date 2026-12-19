@@ -441,6 +441,134 @@ fn local_feed_revision_skips_unchanged_entry_preparation() {
 }
 
 #[test]
+fn refresh_discards_old_urls_and_commits_validators_with_articles() {
+    let (_directory, mut store) = test_store();
+    let old_url = "https://example.com/old.xml";
+    let new_url = "https://example.com/new.xml";
+    store
+        .connection
+        .execute(
+            "INSERT INTO feeds(id,feed_url,title,etag,last_modified,last_error)
+         VALUES(1,?1,'Original','old-tag','old-date','old error')",
+            [old_url],
+        )
+        .unwrap();
+    let prepare = |url| {
+        let bytes = include_bytes!("../../tests/fixtures/sample_feed.xml");
+        let feed = feed_rs::parser::parse(bytes.as_slice()).unwrap();
+        Store::prepare_fetched_feed(
+            url,
+            FetchedFeed::from_parsed(feed, Some("response-tag".into()), None),
+        )
+        .unwrap()
+    };
+    let stale = prepare(old_url);
+    store
+        .update_feed(1, "Updated", None, new_url, false)
+        .unwrap();
+    let input = store.local_feed_refresh_input(1).unwrap();
+    assert!(input.etag.is_none() && input.modified.is_none());
+    store
+        .set_feed_refresh_error(1, new_url, "new error")
+        .unwrap();
+    store
+        .set_feed_refresh_error(1, old_url, "stale error")
+        .unwrap();
+    let unchanged =
+        Store::prepare_fetched_feed(old_url, FetchedFeed::not_modified(None, None)).unwrap();
+    store
+        .persist_prepared_feed(old_url, Some(1), unchanged)
+        .unwrap();
+    assert!(
+        !store
+            .persist_prepared_feed(old_url, Some(1), stale)
+            .unwrap()
+            .feed_changed
+    );
+    let error: String = store
+        .connection
+        .query_row("SELECT last_error FROM feeds WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(error, "new error");
+    assert!(
+        store
+            .snapshot(Scope::All, "", 20, None, false)
+            .unwrap()
+            .articles
+            .is_empty()
+    );
+
+    store
+        .connection
+        .execute_batch(
+            "CREATE TRIGGER reject_article BEFORE INSERT ON articles
+         BEGIN SELECT RAISE(ABORT, 'mock article write failure'); END;",
+        )
+        .unwrap();
+    assert!(
+        store
+            .persist_prepared_feed(new_url, Some(1), prepare(new_url))
+            .is_err()
+    );
+    assert!(store.local_feed_refresh_input(1).unwrap().etag.is_none());
+    store
+        .connection
+        .execute_batch("DROP TRIGGER reject_article")
+        .unwrap();
+    assert!(
+        store
+            .persist_prepared_feed(new_url, Some(1), prepare(new_url))
+            .unwrap()
+            .feed_changed
+    );
+    assert_eq!(
+        store.local_feed_refresh_input(1).unwrap().etag.as_deref(),
+        Some("response-tag")
+    );
+}
+
+#[test]
+fn opml_import_keeps_user_labels_across_refresh_and_duplicate_import() {
+    let (_directory, mut store) = test_store();
+    let url = "https://example.org/rss";
+    let prepare = || {
+        let bytes = include_bytes!("../../tests/fixtures/sample_feed.xml");
+        let feed = feed_rs::parser::parse(bytes.as_slice()).unwrap();
+        Store::prepare_fetched_feed(url, FetchedFeed::from_parsed(feed, None, None)).unwrap()
+    };
+    assert!(
+        store
+            .persist_imported_feed_response(
+                url,
+                prepare(),
+                Some("My title".into()),
+                Some("My folder".into())
+            )
+            .unwrap()
+    );
+    let first = store.snapshot(Scope::All, "", 20, None, true).unwrap();
+    let feed_id = first.feeds[0].id;
+    store
+        .persist_prepared_feed(url, Some(feed_id), prepare())
+        .unwrap();
+    assert!(
+        !store
+            .persist_imported_feed_response(
+                url,
+                prepare(),
+                Some("Other title".into()),
+                Some("Other folder".into())
+            )
+            .unwrap()
+    );
+    let after = store.snapshot(Scope::All, "", 20, None, true).unwrap();
+    assert_eq!(after.feeds[0].title, "My title");
+    assert_eq!(after.feeds[0].folder.as_deref(), Some("My folder"));
+}
+
+#[test]
 fn known_provider_revision_skips_sanitize_and_compression() {
     let entry = RemoteEntry {
         id: 44,
@@ -874,7 +1002,7 @@ fn miniflux_entries_keep_remote_state_and_local_later_flag() {
     changed.status = "read".into();
     changed.starred = true;
     store
-        .save_remote_entries(&[changed], &ids, ProviderKind::Miniflux)
+        .save_remote_entries(std::slice::from_ref(&changed), &ids, ProviderKind::Miniflux)
         .unwrap();
     let article = store.article(article_id).unwrap();
     assert!(article.summary.is_read);
@@ -906,6 +1034,24 @@ fn miniflux_entries_keep_remote_state_and_local_later_flag() {
     ).unwrap();
     assert_eq!(queued, (1, true));
 
+    store.mark(article_id, MarkField::Read, false).unwrap();
+    store.mark(article_id, MarkField::Starred, false).unwrap();
+    changed.content = "<p>Updated on the server</p>".into();
+    store
+        .save_remote_entries(std::slice::from_ref(&changed), &ids, ProviderKind::Miniflux)
+        .unwrap();
+    let article = store.article(article_id).unwrap();
+    assert!(article.content_html.contains("Updated on the server"));
+    assert!(!article.summary.is_read);
+    assert!(!article.summary.is_starred);
+    assert_eq!(store.pending_remote_marks().unwrap().len(), 2);
+
+    changed.status = "removed".into();
+    store
+        .save_remote_entries(&[changed], &ids, ProviderKind::Miniflux)
+        .unwrap();
+    assert!(store.pending_remote_marks().unwrap().is_empty());
+
     let mut removed_feed = remote_feed;
     removed_feed.title = "更名订阅".into();
     removed_feed.feed_url = "https://example.com/new-feed.xml".into();
@@ -913,6 +1059,24 @@ fn miniflux_entries_keep_remote_state_and_local_later_flag() {
         .save_remote_feeds(&[removed_feed], ProviderKind::Miniflux)
         .unwrap();
     assert_eq!(store.remote_feed_id(ids[&42]).unwrap(), Some(42));
+}
+
+#[test]
+fn mark_rolls_back_when_the_provider_queue_write_fails() {
+    let (_directory, store) = test_store_for("provider:miniflux");
+    store
+        .connection
+        .execute_batch(
+            "INSERT INTO feeds(id,feed_url,title,workspace,source,remote_id)
+         VALUES(1,'https://example.com/rss','Feed','provider:miniflux','miniflux',1);
+         INSERT INTO articles(id,feed_id,guid,title,remote_id) VALUES(1,1,'1','Article',42);
+         CREATE TRIGGER reject_provider_mark BEFORE INSERT ON pending_remote_marks
+         BEGIN SELECT RAISE(ABORT, 'mock provider queue write failure'); END;",
+        )
+        .unwrap();
+    assert!(store.mark(1, MarkField::Read, true).is_err());
+    assert!(!store.article(1).unwrap().summary.is_read);
+    assert!(store.pending_remote_marks().unwrap().is_empty());
 }
 
 #[test]
@@ -1325,6 +1489,15 @@ fn article_pages_use_keyset_cursor() {
     assert_eq!(third.articles.len(), 1);
     assert!(!third.has_more);
     assert_eq!(third.articles[0].title, "Title 1");
+
+    let exact_first = store.snapshot(Scope::All, "", 5, None, false).unwrap();
+    assert_eq!(exact_first.articles.len(), 5);
+    assert!(!exact_first.has_more);
+    let exact_last = store
+        .snapshot(Scope::All, "", 1, Some(&cursor), false)
+        .unwrap();
+    assert_eq!(exact_last.articles.len(), 1);
+    assert!(!exact_last.has_more);
 }
 
 #[test]
@@ -1641,6 +1814,14 @@ fn extraction_uses_and_persists_final_page_url_and_content_type() {
     assert_eq!(prepared.source_page_url, source_url);
     assert_eq!(prepared.source_page_content_type, "text/html");
     assert!(store.persist_extraction(prepared).unwrap());
+    let search = store
+        .snapshot(Scope::All, "normal extraction threshold", 20, None, false)
+        .unwrap();
+    assert_eq!(
+        search.articles.len(),
+        1,
+        "extraction is searchable before rendering"
+    );
     let input = store.extraction_input(1, false).unwrap().unwrap();
     assert_eq!(input.cached_page_url.as_deref(), Some(source_url));
     assert_eq!(input.cached_page_content_type.as_deref(), Some("text/html"));
@@ -1791,6 +1972,55 @@ fn removing_subscription_cascades_its_cached_articles() {
         .unwrap();
     assert_eq!(feed_count, 0);
     assert_eq!(article_count, 0);
+}
+
+#[test]
+fn feed_removal_scopes_pending_marks_and_rolls_back_on_delete_failure() {
+    let (_directory, mut store) = test_store_for("provider:miniflux");
+    store
+        .connection
+        .execute_batch(
+            "INSERT INTO feeds(id,feed_url,title,workspace,source,remote_id) VALUES
+          (1,'https://example.org/miniflux','Miniflux','provider:miniflux','miniflux',1),
+          (2,'https://example.org/freshrss','FreshRSS','provider:freshrss','freshrss',1);
+         INSERT INTO articles(id,feed_id,guid,title,remote_id) VALUES
+          (1,1,'entry','Miniflux article',42),(2,2,'entry','FreshRSS article',42);
+         CREATE TRIGGER reject_feed_removal BEFORE DELETE ON feeds WHEN OLD.id=1
+         BEGIN SELECT RAISE(ABORT, 'mock feed removal failure'); END;",
+        )
+        .unwrap();
+    store.mark(1, MarkField::Read, true).unwrap();
+
+    store.remove_feed(2).unwrap();
+    assert_eq!(store.pending_remote_marks().unwrap().len(), 1);
+    assert!(store.remove_feed(1).is_err());
+    assert_eq!(store.pending_remote_marks().unwrap().len(), 1);
+    assert!(store.article(1).unwrap().summary.is_read);
+
+    let new_feed = RemoteFeed {
+        id: 2,
+        title: "New feed".into(),
+        feed_url: "https://example.org/new".into(),
+        site_url: String::new(),
+        language: None,
+        category: None,
+    };
+    assert!(
+        store
+            .save_remote_feeds(std::slice::from_ref(&new_feed), ProviderKind::Miniflux)
+            .is_err()
+    );
+    assert!(!store.has_feed_url(&new_feed.feed_url).unwrap());
+    assert_eq!(store.pending_remote_marks().unwrap().len(), 1);
+
+    store
+        .connection
+        .execute_batch("DROP TRIGGER reject_feed_removal")
+        .unwrap();
+    store
+        .save_remote_feeds(&[new_feed], ProviderKind::Miniflux)
+        .unwrap();
+    assert!(store.pending_remote_marks().unwrap().is_empty());
 }
 
 #[test]

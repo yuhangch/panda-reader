@@ -61,6 +61,8 @@ impl PreparedFeedResponse {
 
 struct PreparedFeed {
     title: String,
+    custom_title: Option<String>,
+    folder: Option<String>,
     site_url: Option<String>,
     articles: Vec<(ParsedArticle, Vec<u8>, String)>,
 }
@@ -328,7 +330,7 @@ impl Store {
                         COUNT(a.id), f.last_error, f.auto_translate_titles
                  FROM feeds f LEFT JOIN articles a ON a.feed_id=f.id AND a.is_read=0
                  WHERE f.workspace=?1
-                 GROUP BY f.id ORDER BY COALESCE(f.folder,''), COALESCE(f.custom_title,f.title) COLLATE NOCASE",
+                 GROUP BY f.id ORDER BY COALESCE(f.folder,''), f.added_at DESC, f.id DESC",
             )?;
             feeds_statement
                 .query_map([&self.workspace], |row| {
@@ -385,7 +387,7 @@ impl Store {
              FROM articles a JOIN feeds f ON f.id=a.feed_id
                  WHERE f.workspace=? AND {filter} {search_filter}
              {cursor_filter}
-             ORDER BY COALESCE(a.published_at,'') DESC,a.id DESC LIMIT {limit}"
+             ORDER BY COALESCE(a.published_at,'') DESC,a.id DESC LIMIT ?"
         );
         let mut statement = self.connection.prepare(&sql)?;
         let map_row = |row: &rusqlite::Row<'_>| {
@@ -424,10 +426,16 @@ impl Store {
             params.push(cursor_pub.into());
             params.push(cursor_id.into());
         }
-        let articles = statement
+        // Look ahead one row to distinguish a full last page from a page
+        // that actually has a successor.
+        params.push(limit.saturating_add(1).into());
+        let mut articles = statement
             .query_map(rusqlite::params_from_iter(params), map_row)?
             .collect::<Result<Vec<_>, _>>()?;
-        let has_more = articles.len() as i64 >= limit;
+        let has_more = articles.len() as i64 > limit;
+        if has_more {
+            articles.pop();
+        }
         Ok(ReaderSnapshot {
             feeds,
             articles,
@@ -670,6 +678,8 @@ fn prepare_feed(
     }
     Ok(PreparedFeed {
         title,
+        custom_title: None,
+        folder: None,
         site_url,
         articles,
     })

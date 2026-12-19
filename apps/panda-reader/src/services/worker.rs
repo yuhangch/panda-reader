@@ -44,6 +44,7 @@ pub struct AppServices {
     article_fetch_network: Arc<RwLock<super::ArticleFetchNetwork>>,
     database_path: PathBuf,
     status: tokio::sync::watch::Receiver<ServiceStatus>,
+    search_index_complete: tokio::sync::watch::Receiver<bool>,
     pub(super) article_work_cancellations: ArticleWorkCancellations,
 }
 
@@ -130,6 +131,7 @@ impl AppServices {
         let body_cache = Arc::new(Mutex::new(RenderCache::default()));
         let (sender, mut receiver) = mpsc::channel::<QueuedCommand>(COMMAND_QUEUE_CAPACITY);
         let (status_sender, status) = tokio::sync::watch::channel(ServiceStatus::Starting);
+        let (index_complete_sender, search_index_complete) = tokio::sync::watch::channel(false);
         thread::Builder::new()
             .name("panda-reader-services".into())
             .spawn(move || {
@@ -151,7 +153,7 @@ impl AppServices {
                         }
                     };
                     let index_writer = writer.clone();
-                    thread::Builder::new()
+                    let index_thread = thread::Builder::new()
                         .name("panda-reader-search-index".into())
                         .spawn(move || {
                             // Keep startup and synchronization responsive while an older library is indexed.
@@ -162,7 +164,10 @@ impl AppServices {
                                         store.index_search_batch(50)
                                     });
                                 match indexed {
-                                    Ok(true) => break,
+                                    Ok(true) => {
+                                        index_complete_sender.send_replace(true);
+                                        break;
+                                    }
                                     Ok(false) => {
                                         thread::sleep(std::time::Duration::from_millis(50))
                                     }
@@ -174,8 +179,10 @@ impl AppServices {
                                     }
                                 }
                             }
-                        })
-                        .expect("failed to start article search index worker");
+                        });
+                    if let Err(error) = index_thread {
+                        eprintln!("could not start article search index worker: {error}");
+                    }
                     let state = WorkerState {
                         path: path.clone(),
                         translator_path,
@@ -222,12 +229,17 @@ impl AppServices {
             article_fetch_network,
             database_path,
             status,
+            search_index_complete,
             article_work_cancellations,
         }
     }
 
     pub fn status(&self) -> tokio::sync::watch::Receiver<ServiceStatus> {
         self.status.clone()
+    }
+
+    pub fn search_index_complete(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.search_index_complete.clone()
     }
 
     pub fn send(&self, command: Command) {
@@ -310,12 +322,30 @@ pub(super) fn remote_mark_lock(workspace: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 fn load_plugin_registry(plugin_dir: &std::path::Path) -> PluginRegistry {
-    let settings_path = plugin_dir.join("settings.json");
-    let settings = std::fs::read(&settings_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<PluginSettings>(&bytes).ok())
-        .unwrap_or_default();
-    PluginRegistry::load(plugin_dir, &settings, 0)
+    match read_plugin_settings(plugin_dir) {
+        Ok(settings) => PluginRegistry::load(plugin_dir, &settings, 0),
+        Err(error) => {
+            eprintln!("could not read plugin settings; user plugins disabled: {error:#}");
+            let mut registry = PluginRegistry::load(plugin_dir, &PluginSettings::default(), 0);
+            for plugin in registry
+                .plugins()
+                .into_iter()
+                .filter(|plugin| !plugin.bundled)
+            {
+                let _ = registry.set_enabled(&plugin.manifest.id, false);
+            }
+            registry
+        }
+    }
+}
+
+fn read_plugin_settings(plugin_dir: &std::path::Path) -> anyhow::Result<PluginSettings> {
+    let path = plugin_dir.join("settings.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).context("parse plugin settings"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PluginSettings::default()),
+        Err(error) => Err(error).context("read plugin settings"),
+    }
 }
 
 impl WorkerState {
@@ -341,21 +371,16 @@ impl WorkerState {
     }
 
     fn plugin_settings(&self) -> anyhow::Result<PluginSettings> {
-        let path = self.plugin_dir.join("settings.json");
-        Ok(std::fs::read(path)
-            .ok()
-            .map(|bytes| serde_json::from_slice::<PluginSettings>(&bytes))
-            .transpose()?
-            .unwrap_or_default())
+        read_plugin_settings(&self.plugin_dir)
     }
 
     fn save_plugin_settings(&self, settings: &PluginSettings) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.plugin_dir)?;
         let path = self.plugin_dir.join("settings.json");
-        let bytes = serde_json::to_vec_pretty(settings)?;
-        let temp = self.plugin_dir.join("settings.json.tmp");
-        std::fs::write(&temp, bytes)?;
-        std::fs::rename(temp, path)?;
+        let temp = tempfile::NamedTempFile::new_in(&self.plugin_dir)?;
+        serde_json::to_writer_pretty(temp.as_file(), settings)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -365,19 +390,18 @@ impl WorkerState {
 
     pub(super) fn reload_plugins(&self) -> anyhow::Result<Vec<PluginSummary>> {
         let _operation = lock_mutex(&self.plugin_operations, "plugin operations");
-        self.reload_plugins_locked()
+        Ok(self.reload_plugins_locked(&self.plugin_settings()?))
     }
 
-    fn reload_plugins_locked(&self) -> anyhow::Result<Vec<PluginSummary>> {
+    fn reload_plugins_locked(&self, settings: &PluginSettings) -> Vec<PluginSummary> {
         let generation = read_lock(&self.plugin_registry, "plugin registry")
             .generation()
             .wrapping_add(1);
-        let settings = self.plugin_settings()?;
-        let next = PluginRegistry::load(&self.plugin_dir, &settings, generation);
+        let next = PluginRegistry::load(&self.plugin_dir, settings, generation);
         let plugins = next.plugins();
         *write_lock(&self.plugin_registry, "plugin registry") = Arc::new(next);
         RenderCache::lock(&self.body_cache).clear();
-        Ok(plugins)
+        plugins
     }
 
     pub(super) fn set_plugin_enabled(
@@ -389,16 +413,17 @@ impl WorkerState {
         let mut settings = self.plugin_settings()?;
         settings.set_enabled(id, enabled);
         self.save_plugin_settings(&settings)?;
-        self.reload_plugins_locked()
+        Ok(self.reload_plugins_locked(&settings))
     }
 
     pub(super) fn remove_plugin(&self, id: &str) -> anyhow::Result<Vec<PluginSummary>> {
         let _operation = lock_mutex(&self.plugin_operations, "plugin operations");
-        PluginRegistry::remove_user_plugin(&self.plugin_dir, id)?;
         let mut settings = self.plugin_settings()?;
+        PluginRegistry::remove_user_plugin(&self.plugin_dir, id)?;
         settings.remove(id);
-        self.save_plugin_settings(&settings)?;
-        self.reload_plugins_locked()
+        let saved = self.save_plugin_settings(&settings);
+        let plugins = self.reload_plugins_locked(&settings);
+        saved.map(|()| plugins)
     }
 }
 
@@ -407,59 +432,45 @@ pub(super) fn import_plugin(
     reply: oneshot::Sender<Result<Vec<PluginSummary>, String>>,
     state: &WorkerState,
 ) {
-    let plugin_dir = state.plugin_dir.clone();
-    let registry = state.plugin_registry.clone();
-    let body_cache = state.body_cache.clone();
-    let operations = state.plugin_operations.clone();
+    let state = state.clone();
     long_job(reply, move |runtime| {
         (|| -> anyhow::Result<Vec<PluginSummary>> {
-            let _operation = lock_mutex(&operations, "plugin operations");
             let source = source.trim();
             if source.is_empty() {
                 bail!("enter a plugin folder path, ZIP path, or HTTPS ZIP URL");
             }
-            if source
+            let remote_source = source
                 .get(..8)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
                 || source
                     .get(..7)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
-            {
-                let bytes = runtime.block_on(download_plugin_archive(source))?;
-                PluginRegistry::install_archive(&bytes, &plugin_dir)?;
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+            let archive = if remote_source {
+                Some(runtime.block_on(download_plugin_file(source, MAX_PLUGIN_DOWNLOAD_BYTES))?)
+            } else {
+                None
+            };
+            // Only serialize changes to the installed files and registry.
+            let _operation = lock_mutex(&state.plugin_operations, "plugin operations");
+            let settings = state.plugin_settings()?;
+            if let Some(bytes) = archive {
+                PluginRegistry::install_archive(&bytes, &state.plugin_dir)?;
             } else {
                 let path = PathBuf::from(source);
                 if path.is_dir() {
-                    PluginRegistry::install_directory(&path, &plugin_dir)?;
+                    PluginRegistry::install_directory(&path, &state.plugin_dir)?;
                 } else if path.is_file()
                     && path
                         .extension()
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
                 {
-                    let metadata = std::fs::metadata(&path)?;
-                    if metadata.len() > MAX_PLUGIN_DOWNLOAD_BYTES as u64 {
-                        bail!("plugin archive exceeds the 8 MiB size limit");
-                    }
-                    let bytes = std::fs::read(&path)?;
-                    PluginRegistry::install_archive(&bytes, &plugin_dir)?;
+                    PluginRegistry::install_archive_file(&path, &state.plugin_dir)?;
                 } else {
                     bail!("select a plugin folder, a .zip archive, or an HTTPS .zip URL");
                 }
             }
 
-            let settings_path = plugin_dir.join("settings.json");
-            let settings = std::fs::read(&settings_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<PluginSettings>(&bytes).ok())
-                .unwrap_or_default();
-            let generation = read_lock(&registry, "plugin registry")
-                .generation()
-                .wrapping_add(1);
-            let next = PluginRegistry::load(&plugin_dir, &settings, generation);
-            let plugins = next.plugins();
-            *write_lock(&registry, "plugin registry") = Arc::new(next);
-            RenderCache::lock(&body_cache).clear();
-            Ok(plugins)
+            Ok(state.reload_plugins_locked(&settings))
         })()
         .map_err(|error| format!("{error:#}"))
     });
@@ -480,13 +491,9 @@ pub(super) fn install_community_plugin(
     reply: oneshot::Sender<Result<Vec<PluginSummary>, String>>,
     state: &WorkerState,
 ) {
-    let plugin_dir = state.plugin_dir.clone();
-    let registry = state.plugin_registry.clone();
-    let body_cache = state.body_cache.clone();
-    let operations = state.plugin_operations.clone();
+    let state = state.clone();
     long_job(reply, move |runtime| {
         (|| -> anyhow::Result<Vec<PluginSummary>> {
-            let _operation = lock_mutex(&operations, "plugin operations");
             let catalog = load_community_catalog(runtime)?;
             let plugin = catalog
                 .plugins
@@ -521,26 +528,25 @@ pub(super) fn install_community_plugin(
                 &payload_file.url,
                 MAX_PLUGIN_DOWNLOAD_BYTES,
             )?;
+            let _operation = lock_mutex(&state.plugin_operations, "plugin operations");
+            let settings = state.plugin_settings()?;
+            let incoming_version = semver::Version::parse(&plugin.version)?;
+            let installed = read_lock(&state.plugin_registry, "plugin registry").plugins();
+            if installed.iter().any(|current| {
+                current.manifest.id == plugin.id
+                    && semver::Version::parse(&current.manifest.version)
+                        .is_ok_and(|version| version > incoming_version)
+            }) {
+                bail!("a newer version of {} is already installed", plugin.name);
+            }
             PluginRegistry::install_community_plugin(
                 plugin,
                 &manifest_bytes,
                 &payload_bytes,
-                &plugin_dir,
+                &state.plugin_dir,
             )?;
 
-            let settings_path = plugin_dir.join("settings.json");
-            let settings = std::fs::read(&settings_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<PluginSettings>(&bytes).ok())
-                .unwrap_or_default();
-            let generation = read_lock(&registry, "plugin registry")
-                .generation()
-                .wrapping_add(1);
-            let next = PluginRegistry::load(&plugin_dir, &settings, generation);
-            let plugins = next.plugins();
-            *write_lock(&registry, "plugin registry") = Arc::new(next);
-            RenderCache::lock(&body_cache).clear();
-            Ok(plugins)
+            Ok(state.reload_plugins_locked(&settings))
         })()
         .map_err(|error| format!("{error:#}"))
     });
@@ -551,7 +557,8 @@ fn load_community_catalog(runtime: &tokio::runtime::Runtime) -> anyhow::Result<C
         let local_catalog =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/community/index.json");
         if local_catalog.is_file() {
-            let bytes = std::fs::read(local_catalog).context("read local community catalog")?;
+            let bytes = read_local_community_file(&local_catalog, MAX_PLUGIN_CATALOG_BYTES)
+                .context("read local community catalog")?;
             return CommunityCatalog::parse(&bytes);
         }
     }
@@ -575,14 +582,35 @@ fn community_plugin_file(
             .join(&plugin.id)
             .join(file_name);
         if local_file.is_file() {
-            let bytes = std::fs::read(local_file).context("read local community plugin file")?;
-            if bytes.len() > max_bytes {
-                bail!("community plugin file exceeds its size limit");
-            }
-            return Ok(bytes);
+            return read_local_community_file(&local_file, max_bytes)
+                .context("read local community plugin file");
         }
     }
     runtime.block_on(download_plugin_file(url, max_bytes))
+}
+
+fn read_local_community_file(path: &std::path::Path, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= max_bytes,
+        "community plugin file exceeds its size limit"
+    );
+    if path
+        .extension()
+        .is_some_and(|extension| extension == "toml")
+    {
+        // Match the catalog generator's LF normalization for Windows checkouts.
+        // Downloaded bytes and binary payloads are always verified as received.
+        let text = std::str::from_utf8(&bytes).context("community plugin TOML is not UTF-8")?;
+        if text.contains("\r\n") {
+            return Ok(text.replace("\r\n", "\n").into_bytes());
+        }
+    }
+    Ok(bytes)
 }
 
 async fn download_plugin_file(url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
@@ -600,7 +628,7 @@ async fn download_plugin_file(url: &str, max_bytes: usize) -> anyhow::Result<Vec
             || !attempt.url().username().is_empty()
             || attempt.url().password().is_some()
         {
-            attempt.stop()
+            attempt.error("plugin redirect exceeds the limit or uses an unsafe URL")
         } else {
             attempt.follow()
         }
@@ -611,9 +639,11 @@ async fn download_plugin_file(url: &str, max_bytes: usize) -> anyhow::Result<Vec
         .user_agent(concat!("PandaReader/", env!("CARGO_PKG_VERSION")))
         .build()?;
     let mut response = client.get(parsed).send().await?.error_for_status()?;
-    if response.url().scheme() != "https" {
-        bail!("community plugin URL redirected to a non-HTTPS address");
-    }
+    anyhow::ensure!(
+        response.status().is_success(),
+        "unexpected plugin download response: {}",
+        response.status()
+    );
     if response
         .content_length()
         .is_some_and(|length| length > max_bytes as u64)
@@ -631,50 +661,6 @@ async fn download_plugin_file(url: &str, max_bytes: usize) -> anyhow::Result<Vec
 }
 
 const MAX_PLUGIN_MANIFEST_BYTES: usize = 64 * 1024;
-
-async fn download_plugin_archive(source: &str) -> anyhow::Result<Vec<u8>> {
-    let url = url::Url::parse(source).context("invalid plugin URL")?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        bail!("plugin URLs must use HTTPS and cannot include credentials");
-    }
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5
-            || attempt.url().scheme() != "https"
-            || !attempt.url().username().is_empty()
-            || attempt.url().password().is_some()
-        {
-            attempt.stop()
-        } else {
-            attempt.follow()
-        }
-    });
-    let client = reqwest::Client::builder()
-        .redirect(redirect)
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    if response.url().scheme() != "https" {
-        bail!("plugin URL redirected to a non-HTTPS address");
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_PLUGIN_DOWNLOAD_BYTES as u64)
-    {
-        bail!("plugin download exceeds the 8 MiB size limit");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_PLUGIN_DOWNLOAD_BYTES {
-            bail!("plugin download exceeds the 8 MiB size limit");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
 
 fn panic_message(panic: &(dyn Any + Send)) -> &str {
     panic
@@ -728,6 +714,75 @@ mod article_cancellation_tests {
         ));
         drop(guard);
         finished_rx.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod community_file_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_settings_keep_user_plugins_inactive() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("plugins");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/community/community.wechat");
+        let id = PluginRegistry::install_directory(&source, &root).unwrap();
+        assert!(
+            load_plugin_registry(&root)
+                .plugins()
+                .iter()
+                .any(|plugin| { plugin.manifest.id == id && plugin.enabled })
+        );
+        let settings = root.join("settings.json");
+        std::fs::write(&settings, b"{invalid").unwrap();
+        assert!(read_plugin_settings(&root).is_err());
+        let plugins = load_plugin_registry(&root).plugins();
+        assert!(
+            plugins
+                .iter()
+                .any(|plugin| plugin.manifest.id == id && !plugin.enabled)
+        );
+        assert!(
+            plugins
+                .iter()
+                .any(|plugin| plugin.bundled && plugin.enabled)
+        );
+        assert_eq!(std::fs::read(settings).unwrap(), b"{invalid");
+    }
+
+    #[test]
+    fn local_community_install_matches_catalog_from_crlf_checkout() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog =
+            CommunityCatalog::parse(include_bytes!("../../../../plugins/community/index.json"))
+                .unwrap();
+        let plugin = catalog
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == "community.wechat")
+            .unwrap();
+        let manifest = directory.path().join("manifest.toml");
+        let rules = directory.path().join("rules.toml");
+        let manifest_source =
+            include_str!("../../../../plugins/community/community.wechat/manifest.toml");
+        let rules_source =
+            include_str!("../../../../plugins/community/community.wechat/rules.toml");
+        let crlf = |value: &str| value.replace("\r\n", "\n").replace('\n', "\r\n");
+        std::fs::write(&manifest, crlf(manifest_source)).unwrap();
+        std::fs::write(&rules, crlf(rules_source)).unwrap();
+        PluginRegistry::install_community_plugin(
+            plugin,
+            &read_local_community_file(&manifest, 64 * 1024).unwrap(),
+            &read_local_community_file(&rules, 64 * 1024).unwrap(),
+            &directory.path().join("installed"),
+        )
+        .unwrap();
+
+        let binary = directory.path().join("plugin.wasm");
+        std::fs::write(&binary, b"\0\r\n").unwrap();
+        assert_eq!(read_local_community_file(&binary, 3).unwrap(), b"\0\r\n");
+        assert!(read_local_community_file(&binary, 2).is_err());
     }
 }
 

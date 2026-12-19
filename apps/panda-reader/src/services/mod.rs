@@ -23,5 +23,7 @@ pub(crate) use command::TitleTranslationInput;
 pub(crate) use command::TitleTranslationStatus;
 #[allow(unused_imports)]
 pub(crate) use diagnostics::{redact_diagnostic_message, write_sync_summary_log};
+#[cfg(not(test))]
+pub(crate) use subscriptions::write_opml_file;
 pub use worker::AppServices;
 pub use worker::ServiceStatus;

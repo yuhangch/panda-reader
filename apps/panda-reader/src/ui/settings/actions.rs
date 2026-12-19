@@ -116,7 +116,7 @@ impl ReaderWindow {
 
     pub(in crate::ui) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         self.update_status = UpdateStatus::Checking;
-        updater::start_check(self.data_dir.clone(), self.update_events.clone());
+        updater::start_manual_check(self.data_dir.clone(), self.update_events.clone());
         self.settings.check_community_plugins(cx);
         cx.notify();
     }
@@ -130,18 +130,26 @@ impl ReaderWindow {
             cx.notify();
             return;
         }
-        let keep = match &self.update_status {
-            UpdateStatus::Ready(update)
-            | UpdateStatus::NextLaunch(update)
-            | UpdateStatus::Later(update) => Some(update.package.as_path()),
-            _ => None,
+        let (keep, clear_status_package) = match &self.update_status {
+            UpdateStatus::Ready(update) | UpdateStatus::Later(update) => {
+                (None, Some(update.package.clone()))
+            }
+            UpdateStatus::NextLaunch(update) => (Some(update.package.as_path()), None),
+            _ => (None, None),
         };
-        match updater::cleanup_download_cache(&self.data_dir, keep) {
-            Ok(0) => self.set_flash(self.t("No old update downloads to remove"), cx),
+        let result = updater::cleanup_download_cache(&self.data_dir, keep);
+        if clear_status_package
+            .as_ref()
+            .is_some_and(|package| !package.exists())
+        {
+            self.update_status = UpdateStatus::Idle;
+        }
+        match result {
+            Ok(0) => self.set_flash(self.t("No downloaded update packages to remove"), cx),
             Ok(count) => self.set_flash(
                 i18n::format(
                     self.preferences.language,
-                    "Removed {} old update download(s)",
+                    "Removed {} downloaded update package(s)",
                     &count.to_string(),
                 ),
                 cx,

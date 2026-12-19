@@ -1,6 +1,6 @@
 use crate::ui::components::text_input;
 use crate::ui::i18n;
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{Disableable as _, StyledExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -61,6 +61,7 @@ impl Render for ArticleList {
                                         Button::new("mark-all-read")
                                             .small()
                                             .ghost()
+                                            .disabled(self.is_loading)
                                             .tooltip(i18n::text(language, "Mark all as read"))
                                             .label(i18n::text(language, "Read all"))
                                             .on_click({
@@ -117,7 +118,7 @@ impl Render for ArticleList {
             );
         } else {
             let scroll = self.scroll.clone();
-            let can_load_more = self.has_more;
+            let can_load_more = self.has_more && !self.snapshot_pending;
             list = list.child(
                 div()
                     .relative()

@@ -93,6 +93,8 @@ enum MinifluxCursor {
         offset: usize,
         #[serde(default)]
         fallback: bool,
+        #[serde(default)]
+        started_at: i64,
     },
     Changed {
         since: i64,
@@ -122,12 +124,18 @@ impl ProviderKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderSettings {
     pub endpoint: String,
     pub username: String,
     pub secret: String,
+}
+
+impl std::fmt::Debug for ProviderSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderSettings").finish_non_exhaustive()
+    }
 }
 
 pub type ProviderSettingsMap = HashMap<ProviderKind, ProviderSettings>;
@@ -294,11 +302,16 @@ impl ProviderClient {
                         Some(MinifluxCursor::Full {
                             offset,
                             fallback: true,
+                            ..
                         }),
                     ) => Some(*offset),
                     _ => None,
                 };
-                let offset = changed_window
+                let full_started_at = match stored.as_ref() {
+                    Some(MinifluxCursor::Full { started_at, .. }) => *started_at,
+                    _ => chrono::Utc::now().timestamp(),
+                };
+                let mut offset = changed_window
                     .map(|(_, _, offset)| offset)
                     .or(fallback_offset)
                     .or_else(|| match stored.as_ref() {
@@ -316,6 +329,8 @@ impl ProviderClient {
                         Ok(page) => page,
                         Err(error) if unsupported_change_filter(&error) => {
                             full_sync = true;
+                            // A changed-entry offset does not index the unfiltered list.
+                            offset = 0;
                             client.entries(offset, 500).await?
                         }
                         Err(error) => return Err(error),
@@ -331,6 +346,7 @@ impl ProviderClient {
                             offset: next_offset,
                             fallback: fallback_offset.is_some()
                                 || (changed_window.is_some() && full_sync),
+                            started_at: full_started_at,
                         }
                     } else if let Some((since, until, _)) = changed_window {
                         MinifluxCursor::Changed {
@@ -342,6 +358,7 @@ impl ProviderClient {
                         MinifluxCursor::Full {
                             offset: next_offset,
                             fallback: false,
+                            started_at: full_started_at,
                         }
                     };
                     next
@@ -349,7 +366,8 @@ impl ProviderClient {
                     MinifluxCursor::Checkpoint { changed_at: until }
                 } else {
                     MinifluxCursor::Checkpoint {
-                        changed_at: chrono::Utc::now().timestamp(),
+                        // Revisit changes made while earlier full-sync pages were being read.
+                        changed_at: full_started_at,
                     }
                 };
                 let entries = page
@@ -520,6 +538,34 @@ mod tests {
     }
 
     #[test]
+    fn provider_debug_output_omits_credentials_and_endpoint() {
+        let endpoint = "https://user:url-password@example.org/?token=query-secret";
+        let settings = ProviderSettings {
+            endpoint: endpoint.into(),
+            username: "private-account".into(),
+            secret: "private-api-token".into(),
+        };
+        let miniflux = panda_miniflux::Connection {
+            endpoint: settings.endpoint.clone(),
+            token: settings.secret.clone(),
+        };
+        let freshrss = FreshRssConnection {
+            endpoint: settings.endpoint.clone(),
+            username: settings.username.clone(),
+            password: settings.secret.clone(),
+        };
+        let debug = format!("{settings:?} {miniflux:?} {freshrss:?}");
+        for secret in [
+            "url-password",
+            "query-secret",
+            "private-account",
+            "private-api-token",
+        ] {
+            assert!(!debug.contains(secret));
+        }
+    }
+
+    #[test]
     fn miniflux_older_versions_fall_back_to_resumable_full_sync() {
         use std::io::{Read as _, Write as _};
 
@@ -570,8 +616,16 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let interrupted = SyncCursor {
+            value: serde_json::to_string(&MinifluxCursor::Changed {
+                since: 100,
+                until: 200,
+                offset: 12,
+            })
+            .unwrap(),
+        };
         let first = runtime
-            .block_on(remote.entries_page(SyncMode::Incremental, None))
+            .block_on(remote.entries_page(SyncMode::Incremental, Some(&interrupted)))
             .unwrap();
         assert!(first.full_sync);
         assert!(first.has_more);
@@ -582,6 +636,20 @@ mod tests {
         assert!(second.full_sync);
         assert!(!second.has_more);
         assert_eq!(second.entries[0].id, 1);
+        let first_cursor: MinifluxCursor =
+            serde_json::from_str(&first.next_cursor.unwrap().value).unwrap();
+        let MinifluxCursor::Full { started_at, .. } = first_cursor else {
+            panic!("expected a full-sync continuation");
+        };
+        assert!(started_at > 0);
+        let checkpoint: MinifluxCursor =
+            serde_json::from_str(&second.next_cursor.unwrap().value).unwrap();
+        assert_eq!(
+            checkpoint,
+            MinifluxCursor::Checkpoint {
+                changed_at: started_at
+            }
+        );
 
         let requests = server.join().unwrap();
         assert!(

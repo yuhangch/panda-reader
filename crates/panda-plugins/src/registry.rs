@@ -19,6 +19,7 @@ use url::Url;
 use zip::ZipArchive;
 
 const API_VERSION: u32 = 1;
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_PLUGIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PLUGIN_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PLUGIN_ARCHIVE_ENTRIES: usize = 64;
@@ -205,12 +206,38 @@ impl PluginRegistry {
         let Ok(items) = fs::read_dir(root) else {
             return registry;
         };
-        for item in items.flatten() {
+        // Snapshot the directory listing before recovery creates any entries.
+        for item in items.flatten().collect::<Vec<_>>() {
             if !item.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
-            let directory = item.path();
+            let mut directory = item.path();
             let folder_name = item.file_name().to_string_lossy().to_string();
+            if let Some(id) = folder_name.strip_prefix('.') {
+                if let Some(id) = id.strip_suffix(".backup")
+                    && validate_plugin_id(id).is_ok()
+                {
+                    let destination = root.join(id);
+                    if !destination.exists() {
+                        if let Err(error) = restore_plugin_backup(id, &directory, &destination) {
+                            registry.diagnostics.push(PluginDiagnostic {
+                                plugin_id: id.to_owned(),
+                                message: format!(
+                                    "could not recover interrupted plugin update: {error:#}"
+                                ),
+                            });
+                            continue;
+                        }
+                        directory = destination;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    // An interrupted install may leave an uncommitted staging
+                    // directory. Only the previous committed backup is recoverable.
+                    continue;
+                }
+            }
             match load_plugin(&directory, true) {
                 Ok(plugin) => {
                     let mut plugin = plugin;
@@ -454,12 +481,15 @@ impl PluginRegistry {
     }
 
     pub fn install_directory(source: &Path, root: &Path) -> anyhow::Result<String> {
-        let plugin = load_plugin(source, true)?;
-        if plugin.summary.bundled || plugin.summary.manifest.id.starts_with("builtin.") {
+        let (manifest, manifest_bytes) = read_manifest(source)?;
+        if manifest.id.starts_with("builtin.") {
             bail!("built-in plugin IDs cannot be imported");
         }
+        let payload_name = payload_name(manifest.kind);
+        let payload = read_bounded_file(&source.join(payload_name), MAX_PLUGIN_FILE_BYTES)
+            .context("read plugin payload")?;
         fs::create_dir_all(root)?;
-        let id = plugin.summary.manifest.id;
+        let id = manifest.id;
         let destination = root.join(&id);
         let staging = root.join(format!(".{id}.staging"));
         let backup = root.join(format!(".{id}.backup"));
@@ -467,15 +497,16 @@ impl PluginRegistry {
             fs::remove_dir_all(&staging)?;
         }
         if backup.exists() {
-            fs::remove_dir_all(&backup)?;
-        }
-        fs::create_dir(&staging)?;
-        for file in ["manifest.toml", "rules.toml", "plugin.wasm"] {
-            let source_file = source.join(file);
-            if source_file.is_file() {
-                fs::copy(source_file, staging.join(file))?;
+            if destination.exists() {
+                fs::remove_dir_all(&backup)?;
+            } else {
+                restore_plugin_backup(&id, &backup, &destination)?;
             }
         }
+        fs::create_dir(&staging)?;
+        // Stage the exact bytes read above. Ignore unrelated files in an import folder.
+        fs::write(staging.join("manifest.toml"), manifest_bytes)?;
+        fs::write(staging.join(payload_name), payload)?;
         load_plugin(&staging, true)?;
         if destination.exists() {
             fs::rename(&destination, &backup)?;
@@ -487,7 +518,11 @@ impl PluginRegistry {
             return Err(error.into());
         }
         if backup.exists() {
-            fs::remove_dir_all(backup)?;
+            if let Err(error) = fs::remove_dir_all(&backup) {
+                // The new plugin is already active. Keep the backup for startup
+                // cleanup and let the caller reload the registry successfully.
+                eprintln!("updated plugin {id}, but could not remove its previous backup: {error}");
+            }
         }
         Ok(id)
     }
@@ -574,14 +609,33 @@ impl PluginRegistry {
         Self::install_directory(staging.path(), root)
     }
 
+    pub fn install_archive_file(path: &Path, root: &Path) -> anyhow::Result<String> {
+        let bytes = read_bounded_file(path, MAX_PLUGIN_ARCHIVE_BYTES as u64)
+            .context("read plugin ZIP archive")?;
+        Self::install_archive(&bytes, root)
+    }
+
     pub fn remove_user_plugin(root: &Path, plugin_id: &str) -> anyhow::Result<()> {
         validate_plugin_id(plugin_id)?;
+        let backup = root.join(format!(".{plugin_id}.backup"));
+        if backup.exists() {
+            fs::remove_dir_all(backup)?;
+        }
         let directory = root.join(plugin_id);
         if directory.exists() {
             fs::remove_dir_all(directory)?;
         }
         Ok(())
     }
+}
+
+fn restore_plugin_backup(id: &str, backup: &Path, destination: &Path) -> anyhow::Result<()> {
+    let plugin = load_plugin(backup, true)?;
+    if plugin.summary.manifest.id != id {
+        bail!("plugin backup ID does not match its directory");
+    }
+    fs::rename(backup, destination)?;
+    Ok(())
 }
 
 fn load_builtin_wiki_cateat(enabled: bool) -> PluginEntry {
@@ -614,27 +668,51 @@ impl Default for PluginRegistry {
     }
 }
 
-fn load_plugin(root: &Path, enabled: bool) -> anyhow::Result<PluginEntry> {
-    let manifest_bytes = fs::read(root.join("manifest.toml")).context("read manifest.toml")?;
-    if manifest_bytes.len() > 64 * 1024 {
-        bail!("manifest exceeds 64 KiB");
-    }
+fn read_bounded_file(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        fs::metadata(path)?.is_file(),
+        "plugin input must be a regular file"
+    );
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "plugin input must be a regular file");
+    anyhow::ensure!(
+        metadata.len() <= limit,
+        "plugin file exceeds its {limit}-byte size limit"
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "plugin file exceeds its {limit}-byte size limit"
+    );
+    Ok(bytes)
+}
+
+fn read_manifest(root: &Path) -> anyhow::Result<(PluginManifest, Vec<u8>)> {
+    let manifest_bytes = read_bounded_file(&root.join("manifest.toml"), MAX_PLUGIN_MANIFEST_BYTES)
+        .context("read manifest.toml")?;
     let manifest_text =
         std::str::from_utf8(&manifest_bytes).context("manifest.toml is not UTF-8")?;
     let manifest: PluginManifest = toml::from_str(manifest_text).context("parse manifest.toml")?;
     validate_manifest(&manifest)?;
-    let payload_path = match manifest.kind {
-        PluginKind::Rules => root.join("rules.toml"),
-        PluginKind::Wasm => root.join("plugin.wasm"),
-    };
-    if fs::metadata(&payload_path)
-        .context("read plugin payload")?
-        .len()
-        > MAX_PLUGIN_FILE_BYTES
-    {
-        bail!("plugin payload exceeds the 4 MiB limit");
+    Ok((manifest, manifest_bytes))
+}
+
+fn payload_name(kind: PluginKind) -> &'static str {
+    match kind {
+        PluginKind::Rules => "rules.toml",
+        PluginKind::Wasm => "plugin.wasm",
     }
-    let payload = fs::read(payload_path)?;
+}
+
+fn load_plugin(root: &Path, enabled: bool) -> anyhow::Result<PluginEntry> {
+    let (manifest, manifest_bytes) = read_manifest(root)?;
+    let payload = read_bounded_file(
+        &root.join(payload_name(manifest.kind)),
+        MAX_PLUGIN_FILE_BYTES,
+    )
+    .context("read plugin payload")?;
     let mut plugin_hash = Sha256::new();
     plugin_hash.update(&manifest_bytes);
     plugin_hash.update(&payload);
@@ -771,11 +849,15 @@ fn valid_network_host(domain: &str) -> bool {
 fn validate_plugin_id(id: &str) -> anyhow::Result<()> {
     if id.is_empty()
         || id.len() > 96
+        || id.starts_with('.')
+        || id.ends_with('.')
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
     {
-        bail!("plugin ID may contain only letters, digits, `.`, `-`, and `_`");
+        bail!(
+            "plugin ID may contain only letters, digits, `.`, `-`, and `_`, and cannot start or end with a dot"
+        );
     }
     Ok(())
 }
@@ -891,6 +973,94 @@ capabilities = ["document_read", "document_write"]
                 .html
                 .contains("Keep")
         );
+    }
+
+    #[test]
+    fn directory_import_bounds_declared_files_and_ignores_extra_payloads() {
+        let source = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let manifest = source.path().join("manifest.toml");
+        let rules = source.path().join("rules.toml");
+        fs::File::create(&manifest)
+            .unwrap()
+            .set_len(MAX_PLUGIN_MANIFEST_BYTES + 1)
+            .unwrap();
+        let error = PluginRegistry::install_directory(source.path(), root.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("size limit"));
+
+        fs::write(
+            &manifest,
+            include_str!("../../../plugins/community/community.wechat/manifest.toml"),
+        )
+        .unwrap();
+        fs::File::create(&rules)
+            .unwrap()
+            .set_len(MAX_PLUGIN_FILE_BYTES + 1)
+            .unwrap();
+        let error = PluginRegistry::install_directory(source.path(), root.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("size limit"));
+
+        fs::write(
+            rules,
+            include_str!("../../../plugins/community/community.wechat/rules.toml"),
+        )
+        .unwrap();
+        fs::File::create(source.path().join("plugin.wasm"))
+            .unwrap()
+            .set_len(MAX_PLUGIN_FILE_BYTES + 1)
+            .unwrap();
+        let id = PluginRegistry::install_directory(source.path(), root.path()).unwrap();
+        assert!(!root.path().join(id).join("plugin.wasm").exists());
+    }
+
+    #[test]
+    fn interrupted_install_restores_backup_and_never_loads_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let id = "community.wechat";
+        let backup = root.join(".community.wechat.backup");
+        let staging = root.join(".community.wechat.staging");
+        let installed = root.join(id);
+        let manifest = include_str!("../../../plugins/community/community.wechat/manifest.toml");
+        let rules = include_str!("../../../plugins/community/community.wechat/rules.toml");
+        for directory in [&backup, &staging] {
+            fs::create_dir(directory).unwrap();
+            fs::write(directory.join("manifest.toml"), manifest).unwrap();
+            fs::write(directory.join("rules.toml"), rules).unwrap();
+        }
+        let registry = PluginRegistry::load(root, &PluginSettings::default(), 1);
+        assert!(installed.is_dir());
+        assert!(!backup.exists());
+        assert!(registry.diagnostics().is_empty());
+        assert_eq!(
+            registry
+                .plugins()
+                .iter()
+                .filter(|plugin| plugin.manifest.id == id)
+                .count(),
+            1
+        );
+
+        // A backup left after successful replacement must not resurrect an
+        // explicitly removed plugin the next time the registry loads.
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("manifest.toml"), manifest).unwrap();
+        fs::write(backup.join("rules.toml"), rules).unwrap();
+        PluginRegistry::remove_user_plugin(root, id).unwrap();
+        assert!(
+            PluginRegistry::load(root, &PluginSettings::default(), 2)
+                .plugins()
+                .iter()
+                .all(|plugin| plugin.manifest.id != id)
+        );
+    }
+
+    #[test]
+    fn plugin_ids_cannot_escape_or_alias_install_directories() {
+        for id in [".", "..", ".example", "example.", "../example"] {
+            assert!(validate_plugin_id(id).is_err(), "{id}");
+        }
+        assert!(validate_plugin_id("community.example").is_ok());
     }
 
     #[test]

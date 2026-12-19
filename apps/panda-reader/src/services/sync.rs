@@ -4,6 +4,7 @@ use super::diagnostics::{LogDetail, write_sync_log};
 use super::worker::{WorkerState, background_job, remote_mark_lock};
 use panda_providers::{ProviderClient, ProviderKind, SyncMode};
 use panda_store::{PendingRemoteMark, Store};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -14,9 +15,17 @@ use tokio::sync::oneshot;
 pub(super) struct SyncOutcome {
     pub(super) saved: usize,
     changed_article_ids: Vec<i64>,
+    mark_error: Option<String>,
 }
 
 impl SyncOutcome {
+    fn refresh_result(self) -> Result<usize, String> {
+        match self.mark_error {
+            Some(error) => Err(error),
+            None => Ok(self.saved),
+        }
+    }
+
     fn merge(&mut self, other: SyncOutcome) {
         self.saved += other.saved;
         self.changed_article_ids.extend(other.changed_article_ids);
@@ -31,6 +40,27 @@ fn sync_log(
     message: impl AsRef<str>,
 ) {
     write_sync_log(database_path, detailed_logging, detail, level, message);
+}
+
+// The caller holds the workspace lock while using remote IDs from the cache.
+pub(super) async fn verify_cached_provider_account(
+    path: &Path,
+    workspace: &str,
+    remote: &ProviderClient,
+    kind: ProviderKind,
+) -> Result<(), String> {
+    let identity = remote.identity().await.map_err(|error| error.to_string())?;
+    let cached = Store::open_read_workspace(path, workspace)
+        .and_then(|store| store.provider_sync_state())
+        .map_err(|error| error.to_string())?;
+    if cached.is_some_and(|cached| {
+        cached.account == identity.account
+            && (cached.provider.is_empty() || cached.provider == kind.key())
+    }) {
+        Ok(())
+    } else {
+        Err("Sync the connected provider account before changing cached subscriptions or article state".into())
+    }
 }
 
 pub(super) fn refresh_feed(
@@ -62,12 +92,21 @@ pub(super) fn refresh_feed(
                         return Err(message);
                     }
                 };
-                let input = Store::open_read_workspace(&path, &workspace)
-                    .and_then(|store| store.remote_feed_id(id))
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "Provider feed has no remote ID".to_owned())?;
                 let started = Instant::now();
-                if let Err(error) = runtime.block_on(remote.refresh_feed(input)) {
+                let refresh = runtime.block_on(async {
+                    let lock = remote_mark_lock(&workspace);
+                    let _guard = lock.lock().await;
+                    verify_cached_provider_account(&path, &workspace, &remote, kind).await?;
+                    let input = Store::open_read_workspace(&path, &workspace)
+                        .and_then(|store| store.remote_feed_id(id))
+                        .map_err(|error| error.to_string())?
+                        .ok_or_else(|| "Provider feed has no remote ID".to_owned())?;
+                    remote
+                        .refresh_feed(input)
+                        .await
+                        .map_err(|error| error.to_string())
+                });
+                if let Err(error) = refresh {
                     let message = format!("{} single-feed refresh failed: {error:#}", kind.key());
                     sync_log(
                         &path,
@@ -98,7 +137,7 @@ pub(super) fn refresh_feed(
                     &detailed_logging,
                     runtime,
                 )
-                .map(|outcome| outcome.saved)
+                .and_then(SyncOutcome::refresh_result)
             } else if provider.is_some() {
                 Err("Connect the selected provider before syncing".into())
             } else {
@@ -131,7 +170,7 @@ pub(super) fn refresh_feed(
                         let message = error.to_string();
                         let failure = message.clone();
                         database.enqueue(workspace, move |store| {
-                            store.set_feed_refresh_error(id, Some(&failure))
+                            store.set_feed_refresh_error(id, &input.url, &failure)
                         })?;
                         Err(message)
                     }
@@ -283,7 +322,7 @@ pub(super) fn refresh(
                 ),
             ),
         }
-        result.map(|outcome| outcome.saved)
+        result.and_then(SyncOutcome::refresh_result)
     });
 }
 
@@ -362,9 +401,10 @@ fn refresh_local_feeds(
                 Err(error) => {
                     let message = error.to_string();
                     let failure = message.clone();
+                    let url = feed.url.clone();
                     database
                         .enqueue(workspace.to_owned(), move |store| {
-                            store.set_feed_refresh_error(feed.id, Some(&failure))
+                            store.set_feed_refresh_error(feed.id, &url, &failure)
                         })
                         .map_err(|enqueue_error| format!("{message}; {enqueue_error}"))?;
                     failures.push(format!("{}: {message}", feed.url));
@@ -541,8 +581,19 @@ async fn sync_provider_async(
         })
         .map_err(|e| e.to_string())?;
 
-    if !reset {
-        flush_remote_marks(path, workspace, database, remote).await?;
+    let mut outcome = SyncOutcome::default();
+    if !reset && let Err(error) = flush_remote_marks(path, workspace, database, remote).await {
+        let message = format!("Could not sync reading state: {error}");
+        sync_log(
+            path,
+            detailed_logging,
+            LogDetail::Summary,
+            "ERROR",
+            &message,
+        );
+        // A rejected mark should not block new articles or remote deletions.
+        // Incoming pages preserve local marks until they are acknowledged.
+        outcome.mark_error = Some(message);
     }
 
     let feed_ids = database
@@ -551,7 +602,7 @@ async fn sync_provider_async(
         })
         .map_err(|e| e.to_string())?;
     let mut cursor = cursor;
-    let mut outcome = SyncOutcome::default();
+    let mut seen_cursors: HashSet<_> = cursor.iter().map(|cursor| cursor.value.clone()).collect();
     let mut full_sync = matches!(mode, SyncMode::Initial | SyncMode::Reconcile);
     let mut page_number = 0usize;
     loop {
@@ -581,6 +632,14 @@ async fn sync_provider_async(
         );
         full_sync |= page.full_sync;
         let next_cursor = page.next_cursor.clone();
+        if page.has_more {
+            let next = next_cursor.as_ref().ok_or_else(|| {
+                "Provider returned another sync page without a continuation cursor".to_owned()
+            })?;
+            if !seen_cursors.insert(next.value.clone()) {
+                return Err("Provider returned a repeated continuation cursor".into());
+            }
+        }
         let cursor_for_write = next_cursor.clone();
         let full_at = (!page.has_more && full_sync).then(|| chrono::Utc::now().to_rfc3339());
         let full_at_for_write = full_at.clone();
@@ -609,6 +668,7 @@ async fn sync_provider_async(
         outcome.merge(SyncOutcome {
             saved: saved.count,
             changed_article_ids: saved.changed_article_ids,
+            mark_error: None,
         });
         sync_log(
             path,
@@ -623,9 +683,6 @@ async fn sync_provider_async(
         if !page.has_more {
             break;
         }
-        if next_cursor.is_none() {
-            return Err("Provider returned another sync page without a continuation cursor".into());
-        }
         cursor = next_cursor;
     }
     if reset {
@@ -639,7 +696,7 @@ async fn sync_provider_async(
     Ok(outcome)
 }
 
-async fn flush_remote_marks(
+pub(super) async fn flush_remote_marks(
     path: &Path,
     workspace: &str,
     database: &DbWriter,
@@ -648,41 +705,48 @@ async fn flush_remote_marks(
     let pending: Vec<PendingRemoteMark> = Store::open_read_workspace(path, workspace)
         .and_then(|store| store.pending_remote_marks())
         .map_err(|error| error.to_string())?;
-    let mut read = Vec::new();
-    let mut unread = Vec::new();
-    let mut starred = Vec::new();
-    for mark in &pending {
-        match mark.field.as_str() {
-            "is_read" if mark.value => read.push(mark.remote_id),
-            "is_read" => unread.push(mark.remote_id),
-            "is_starred" => starred.push((mark.remote_id, mark.value)),
-            _ => {}
+    let mut failure = None;
+    for (field, value) in [
+        ("is_read", true),
+        ("is_read", false),
+        ("is_starred", true),
+        ("is_starred", false),
+    ] {
+        let marks: Vec<_> = pending
+            .iter()
+            .filter(|mark| mark.field == field && mark.value == value)
+            .cloned()
+            .collect();
+        // Miniflux bookmarks are individual requests. Acknowledge each success
+        // so a later failure cannot cause already accepted changes to be replayed.
+        let batch_size = if field == "is_starred" && matches!(remote, ProviderClient::Miniflux(_)) {
+            1
+        } else {
+            100
+        };
+        for batch in marks.chunks(batch_size) {
+            let ids: Vec<_> = batch.iter().map(|mark| mark.remote_id).collect();
+            let result = if field == "is_read" {
+                remote.mark_entries_status(&ids, value).await
+            } else {
+                remote.set_starred_entries(&ids, value).await
+            };
+            if let Err(error) = result {
+                failure.get_or_insert_with(|| error.to_string());
+                continue;
+            }
+            let batch = batch.to_vec();
+            database.write(workspace.to_owned(), move |store| {
+                store.acknowledge_remote_marks(&batch).map(|_| ())
+            })?;
         }
     }
-    remote
-        .mark_entries_status(&read, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    remote
-        .mark_entries_status(&unread, false)
-        .await
-        .map_err(|e| e.to_string())?;
-    for (id, value) in starred {
-        remote
-            .set_starred(id, value)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    database
-        .write(workspace.to_owned(), move |store| {
-            store.acknowledge_remote_marks(&pending).map(|_| ())
-        })
-        .map_err(|e| e.to_string())
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::all_local_feeds_failed;
+    use super::*;
 
     #[test]
     fn unchanged_successful_feeds_are_not_reported_as_total_failure() {
@@ -695,5 +759,89 @@ mod tests {
         let failures = vec!["https://example.com/broken.xml: timeout".to_owned()];
         assert!(all_local_feeds_failed(0, &failures));
         assert!(!all_local_feeds_failed(0, &[]));
+    }
+
+    #[test]
+    fn rejected_mark_does_not_block_pull_or_requeue_successful_marks() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (route, status, body) in [
+                ("GET /v1/me", "200 OK", r#"{"id":1,"username":"reader"}"#),
+                (
+                    "GET /v1/feeds",
+                    "200 OK",
+                    r#"[{"id":1,"title":"Feed","feed_url":"https://example.org/feed"}]"#,
+                ),
+                (
+                    "PUT /v1/entries",
+                    "400 Bad Request",
+                    r#"{"error_message":"rejected mark"}"#,
+                ),
+                ("PUT /v1/entries", "204 No Content", ""),
+                (
+                    "GET /v1/entries",
+                    "200 OK",
+                    r#"{"total":1,"entries":[{"id":3,"feed_id":1,"title":"New article","status":"unread"}]}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let count = stream.read(&mut request).unwrap();
+                assert!(String::from_utf8_lossy(&request[..count]).starts_with(route));
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reader.sqlite3");
+        let database = DbWriter::start(path.clone()).unwrap();
+        let workspace = "provider:miniflux";
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO pending_remote_marks(workspace,remote_id,field,value,revision)
+             VALUES('provider:miniflux',1,'is_read',1,1),('provider:miniflux',2,'is_read',0,1);",
+            )
+            .unwrap();
+        let remote = ProviderClient::new(
+            ProviderKind::Miniflux,
+            &panda_providers::ProviderSettings {
+                endpoint,
+                username: String::new(),
+                secret: "mock-token".into(),
+            },
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = sync_provider(
+            &path,
+            workspace,
+            &database,
+            &remote,
+            ProviderKind::Miniflux,
+            &AtomicBool::new(false),
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(outcome.saved, 1);
+        assert!(
+            outcome
+                .refresh_result()
+                .unwrap_err()
+                .contains("Could not sync reading state")
+        );
+        let store = Store::open_read_workspace(&path, workspace).unwrap();
+        let pending = store.pending_remote_marks().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].remote_id, 1);
+        let snapshot = store
+            .snapshot(panda_core::Scope::All, "", 20, None, false)
+            .unwrap();
+        assert_eq!(snapshot.articles[0].title, "New article");
+        server.join().unwrap();
     }
 }

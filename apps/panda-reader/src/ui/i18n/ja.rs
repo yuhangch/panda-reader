@@ -616,18 +616,18 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ),
     ("Checking for updates…", "更新を確認中…"),
     ("Check now", "今すぐ確認"),
-    ("Clean old update downloads", "古い更新インストーラーを削除"),
+    ("Clear update downloads", "更新ダウンロードを削除"),
     (
         "Wait for the update download to finish",
         "更新のダウンロードが完了するまでお待ちください",
     ),
     (
-        "No old update downloads to remove",
-        "削除する古い更新インストーラーはありません",
+        "No downloaded update packages to remove",
+        "削除するダウンロード済み更新パッケージはありません",
     ),
     (
-        "Removed {} old update download(s)",
-        "古い更新インストーラーを{}個削除しました",
+        "Removed {} downloaded update package(s)",
+        "更新パッケージを{}個削除しました",
     ),
     ("Update and restart", "更新して再起動"),
     ("Next launch", "次回起動時"),
@@ -639,6 +639,22 @@ pub(super) const TABLE: &[(&str, &str)] = &[
 ];
 
 pub(super) const ERROR_TABLE: &[(&str, &str)] = &[
+    (
+        "OPML import incomplete",
+        "OPML のインポートが一部失敗しました",
+    ),
+    (
+        "OPML file exceeds 8 MiB",
+        "OPML ファイルが 8 MiB を超えています",
+    ),
+    (
+        "Could not sync reading state",
+        "既読・お気に入りの状態を同期できませんでした",
+    ),
+    (
+        "Sync the connected provider account before changing cached subscriptions or article state",
+        "キャッシュ内の購読や記事の状態を変更する前に、接続中のアカウントを同期してください",
+    ),
     (
         "Background service stopped",
         "バックグラウンドサービスが停止しました",

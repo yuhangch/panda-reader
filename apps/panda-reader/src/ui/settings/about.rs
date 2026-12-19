@@ -95,7 +95,7 @@ impl Settings {
                         Button::new("cleanup-old-update-downloads")
                             .small()
                             .secondary()
-                            .label(owner.t("Clean old update downloads"))
+                            .label(owner.t("Clear update downloads"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cleanup_update_downloads(cx);
                             })),

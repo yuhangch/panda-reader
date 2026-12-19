@@ -19,6 +19,7 @@ const RELEASES_API: &str = "https://api.github.com/repos/yuhangch/panda-reader/r
 const RELEASES_PAGE: &str = "https://github.com/yuhangch/panda-reader/releases";
 const MAX_ASSET_BYTES: u64 = 1_500_000_000;
 static CHECK_RUNNING: AtomicBool = AtomicBool::new(false);
+static CACHE_ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("PANDA_READER_DATA_DIR").filter(|path| !path.is_empty()) {
@@ -29,9 +30,13 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("data"))
 }
 
-/// Remove cached installer packages while preserving any package selected for
-/// installation now or on the next launch. Partial downloads are not touched.
+/// Remove cached installer packages and stale partial downloads while preserving
+/// any package selected by the caller or queued for the next launch.
 pub fn cleanup_download_cache(data_dir: &Path, keep: Option<&Path>) -> Result<usize, String> {
+    // Cleanup runs on the UI thread. Never wait for a package download here.
+    let _cache = CACHE_ACCESS
+        .try_lock()
+        .map_err(|_| "Update cache is busy. Try again after the download finishes.".to_owned())?;
     let cache_dir = data_dir.join("updates");
     let pending_package = fs::read(data_dir.join("pending-update.json"))
         .ok()
@@ -53,8 +58,16 @@ pub fn cleanup_download_cache(data_dir: &Path, keep: Option<&Path>) -> Result<us
             .file_type()
             .map_err(|error| format!("Could not inspect update package: {error}"))?
             .is_file()
-            || !is_release_package_name(&entry.file_name().to_string_lossy())
         {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_package = is_release_package_name(&name);
+        let is_partial = name
+            .strip_suffix(".part")
+            .is_some_and(is_release_package_name);
+        if !is_package && !is_partial {
             continue;
         }
         fs::remove_file(&path)
@@ -182,6 +195,18 @@ struct GithubAsset {
 }
 
 pub fn start_check(data_dir: PathBuf, events: UnboundedSender<UpdateStatus>) {
+    start_check_inner(data_dir, events, false);
+}
+
+pub fn start_manual_check(data_dir: PathBuf, events: UnboundedSender<UpdateStatus>) {
+    start_check_inner(data_dir, events, true);
+}
+
+fn start_check_inner(
+    data_dir: PathBuf,
+    events: UnboundedSender<UpdateStatus>,
+    verify_stale_manifest: bool,
+) {
     if CHECK_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -189,8 +214,8 @@ pub fn start_check(data_dir: PathBuf, events: UnboundedSender<UpdateStatus>) {
         .name("panda-reader-updater".into())
         .spawn(move || {
             let _ = events.send(UpdateStatus::Checking);
-            let status =
-                check_and_download(&data_dir, &events).unwrap_or_else(UpdateStatus::Failed);
+            let status = check_and_download(&data_dir, &events, verify_stale_manifest)
+                .unwrap_or_else(UpdateStatus::Failed);
             let _ = events.send(status);
             CHECK_RUNNING.store(false, Ordering::Release);
         })
@@ -203,13 +228,14 @@ pub fn start_check(data_dir: PathBuf, events: UnboundedSender<UpdateStatus>) {
 fn check_and_download(
     data_dir: &Path,
     events: &UnboundedSender<UpdateStatus>,
+    verify_stale_manifest: bool,
 ) -> Result<UpdateStatus, String> {
     let client = Client::builder()
         .user_agent(concat!("PandaReader/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| error.to_string())?;
-    let release = fetch_release_info(&client)?;
+    let release = fetch_release_info(&client, verify_stale_manifest)?;
     let latest = semver::Version::parse(&release.version).map_err(|_| {
         format!(
             "The latest release has an invalid version: {}",
@@ -262,6 +288,7 @@ fn check_and_download(
     }
 
     let cache_dir = data_dir.join("updates");
+    let _cache = CACHE_ACCESS.lock().unwrap_or_else(|err| err.into_inner());
     fs::create_dir_all(&cache_dir).map_err(|error| error.to_string())?;
     let package = cache_dir.join(&asset.name);
     if !package.is_file() || hash_file(&package)? != expected_sha256 {
@@ -292,16 +319,58 @@ fn manifest_url() -> String {
         .unwrap_or_else(|| STABLE_MANIFEST_URL.to_owned())
 }
 
-fn fetch_release_info(client: &Client) -> Result<ReleaseInfo, String> {
-    let manifest_error = match fetch_stable_manifest(client) {
-        Ok(info) => return Ok(info),
-        Err(error) => error,
-    };
+fn fetch_release_info(client: &Client, verify_stale_manifest: bool) -> Result<ReleaseInfo, String> {
+    let current =
+        semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?;
+    let manifest_result = fetch_stable_manifest(client);
+
+    if let Ok(manifest) = &manifest_result {
+        if !manifest_is_stale(manifest, &current)? {
+            return Ok(manifest.clone());
+        }
+    }
+
+    if !verify_stale_manifest {
+        if let Ok(manifest) = &manifest_result {
+            return Ok(manifest.clone());
+        }
+    }
+
     match fetch_github_release(client) {
-        Ok(info) => Ok(info),
-        Err(api_error) => Err(format!(
-            "Could not check for updates via the release manifest ({manifest_error}) or the GitHub API ({api_error})."
-        )),
+        Ok(release) => match manifest_result {
+            Ok(manifest) => Ok(newer_release(manifest, release)?),
+            Err(_) => Ok(release),
+        },
+        Err(api_error) => match manifest_result {
+            Ok(manifest) => Err(format!(
+                "The update manifest reports {} but may be stale, and the GitHub release check failed: {api_error}",
+                manifest.version
+            )),
+            Err(manifest_error) => Err(format!(
+                "Could not check for updates via the release manifest ({manifest_error}) or the GitHub API ({api_error})."
+            )),
+        },
+    }
+}
+
+fn release_version(release: &ReleaseInfo) -> Result<semver::Version, String> {
+    semver::Version::parse(&release.version).map_err(|_| {
+        format!(
+            "The latest release has an invalid version: {}",
+            release.version
+        )
+    })
+}
+
+fn manifest_is_stale(manifest: &ReleaseInfo, current: &semver::Version) -> Result<bool, String> {
+    Ok(release_version(manifest)? <= *current)
+}
+
+fn newer_release(first: ReleaseInfo, second: ReleaseInfo) -> Result<ReleaseInfo, String> {
+    if release_version(&second)? > release_version(&first)? {
+        Ok(second)
+    } else {
+        Ok(first)
     }
 }
 
@@ -330,9 +399,8 @@ fn fetch_github_release(client: &Client) -> Result<ReleaseInfo, String> {
 
 fn release_info_from_stable(manifest: StableManifest) -> Result<ReleaseInfo, String> {
     let version = manifest.version.trim().trim_start_matches('v');
-    if version.is_empty() {
-        return Err("The update manifest is missing a version.".into());
-    }
+    semver::Version::parse(version)
+        .map_err(|_| "The update manifest has an invalid version.".to_owned())?;
     let html_url = manifest
         .html_url
         .filter(|url| url.starts_with("https://github.com/yuhangch/panda-reader/"))
@@ -1325,10 +1393,11 @@ fn cleanup_stale_windows_helper_copies() {
 #[cfg(test)]
 mod updater_tests {
     use super::{
-        GithubAsset, GithubRelease, StableAsset, StableManifest, WindowsInstallScope,
-        classify_windows_install_scope, cleanup_download_cache, is_release_package_name,
-        is_trusted_download_url, normalize_windows_path, release_info_from_github,
-        release_info_from_stable, windows_setup_scope_argument,
+        GithubAsset, GithubRelease, RELEASES_PAGE, ReleaseInfo, StableAsset, StableManifest,
+        WindowsInstallScope, classify_windows_install_scope, cleanup_download_cache,
+        is_release_package_name, is_trusted_download_url, manifest_is_stale, newer_release,
+        normalize_windows_path, release_info_from_github, release_info_from_stable,
+        windows_setup_scope_argument,
     };
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -1348,11 +1417,11 @@ mod updater_tests {
 
         assert_eq!(
             cleanup_download_cache(directory.path(), Some(&selected)).unwrap(),
-            1
+            2
         );
         assert!(!old.exists());
         assert!(selected.exists());
-        assert!(partial.exists());
+        assert!(!partial.exists());
         assert!(unrelated.exists());
     }
 
@@ -1372,6 +1441,16 @@ mod updater_tests {
         ));
         assert!(!is_release_package_name("panda-reader-not-a-version.exe"));
         assert!(!is_release_package_name("unrelated.exe"));
+    }
+
+    #[test]
+    fn invalid_manifest_version_is_rejected_before_asset_selection() {
+        let result = release_info_from_stable(StableManifest {
+            version: "invalid".into(),
+            html_url: None,
+            assets: Default::default(),
+        });
+        assert!(result.unwrap_err().contains("invalid version"));
     }
 
     #[test]
@@ -1400,6 +1479,62 @@ mod updater_tests {
             info.assets[0].sha256.as_deref(),
             Some("82c6da310c22b4081a70ca2c92326201cee2cacbd2a75eb1e1749685f8a083cd")
         );
+    }
+
+    #[test]
+    fn newer_release_prefers_api_version_when_pages_manifest_is_stale() {
+        let manifest = ReleaseInfo {
+            version: "0.2.12".into(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+        let api = ReleaseInfo {
+            version: "0.2.14".into(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+
+        assert_eq!(newer_release(manifest, api).unwrap().version, "0.2.14");
+    }
+
+    #[test]
+    fn newer_release_keeps_pages_version_when_api_response_is_older() {
+        let manifest = ReleaseInfo {
+            version: "0.2.14".into(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+        let api = ReleaseInfo {
+            version: "0.2.12".into(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+
+        assert_eq!(newer_release(manifest, api).unwrap().version, "0.2.14");
+    }
+
+    #[test]
+    fn current_or_older_manifest_is_detected_as_stale() {
+        let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let current_manifest = ReleaseInfo {
+            version: current.to_string(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+        let older_manifest = ReleaseInfo {
+            version: "0.2.12".into(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+        let newer_manifest = ReleaseInfo {
+            version: "999.0.0".into(),
+            html_url: RELEASES_PAGE.into(),
+            assets: Vec::new(),
+        };
+
+        assert!(manifest_is_stale(&current_manifest, &current).unwrap());
+        assert!(manifest_is_stale(&older_manifest, &current).unwrap());
+        assert!(!manifest_is_stale(&newer_manifest, &current).unwrap());
     }
 
     #[test]

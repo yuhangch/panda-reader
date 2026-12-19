@@ -333,12 +333,11 @@ pub(super) fn save_reading_progress(
     reply: oneshot::Sender<Result<(), String>>,
     state: &WorkerState,
 ) {
-    let database = state.database.clone();
-    job(reply, move |_| {
-        database.write(workspace, move |store| {
+    state
+        .database
+        .submit_ordered(workspace, reply, move |store| {
             store.save_reading_progress(id, progress)
-        })
-    });
+        });
 }
 
 pub(super) fn mark_all_read(
@@ -352,15 +351,15 @@ pub(super) fn mark_all_read(
     let provider = state.provider_kind_for(&workspace);
     let config = provider.and_then(|kind| state.provider_settings(kind));
     let database = state.database.clone();
-    job(reply, move |_| {
-        let count = database.write(workspace.clone(), move |store| {
-            store.mark_all_read(scope, &search).map_err(Into::into)
-        })?;
-        if let (Some(kind), Some(config)) = (provider, config) {
-            queue_remote_mark_flush(path, workspace, database, kind, config);
-        }
-        Ok(count)
-    });
+    state
+        .database
+        .submit_ordered(workspace.clone(), reply, move |store| {
+            let count = store.mark_all_read(scope, &search)?;
+            if let (Some(kind), Some(config)) = (provider, config) {
+                queue_remote_mark_flush(path, workspace, database, kind, config);
+            }
+            Ok(count)
+        });
 }
 
 pub(super) fn mark(
@@ -375,21 +374,20 @@ pub(super) fn mark(
     let provider = state.provider_kind_for(&workspace);
     let config = provider.and_then(|kind| state.provider_settings(kind));
     let database = state.database.clone();
-    job(reply, move |_| {
-        let (remote_id, changed) = database.write(workspace.clone(), move |store| {
+    state
+        .database
+        .submit_ordered(workspace.clone(), reply, move |store| {
             let remote_id = store.remote_entry_id(id)?;
             let changed = store.mark(id, field, value)?;
-            Ok((remote_id, changed))
-        })?;
-        if changed
-            && remote_id.is_some()
-            && !matches!(field, MarkField::Later)
-            && let (Some(kind), Some(config)) = (provider, config)
-        {
-            queue_remote_mark_flush(path, workspace, database, kind, config);
-        }
-        Ok(())
-    });
+            if changed
+                && remote_id.is_some()
+                && !matches!(field, MarkField::Later)
+                && let (Some(kind), Some(config)) = (provider, config)
+            {
+                queue_remote_mark_flush(path, workspace, database, kind, config);
+            }
+            Ok(())
+        });
 }
 
 fn queue_remote_mark_flush(
@@ -416,7 +414,16 @@ fn queue_remote_mark_flush(
         let result = match ProviderClient::new(kind, &config) {
             Ok(remote) => runtime.block_on(async {
                 let _guard = remote_lock.lock().await;
-                flush_remote_marks(&path, &job_workspace, &database, &remote).await
+                if Store::open_read_workspace(&path, &job_workspace)
+                    .and_then(|store| store.pending_remote_marks())
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+                {
+                    return Ok(());
+                }
+                super::sync::verify_cached_provider_account(&path, &job_workspace, &remote, kind)
+                    .await?;
+                super::sync::flush_remote_marks(&path, &job_workspace, &database, &remote).await
             }),
             Err(error) => Err(error.to_string()),
         };
@@ -441,55 +448,6 @@ fn queue_remote_mark_flush(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&workspace);
-    }
-}
-
-async fn flush_remote_marks(
-    path: &std::path::Path,
-    workspace: &str,
-    database: &DbWriter,
-    remote: &ProviderClient,
-) -> Result<(), String> {
-    loop {
-        let pending = Store::open_read_workspace(path, workspace)
-            .map_err(|error| error.to_string())?
-            .pending_remote_marks()
-            .map_err(|error| error.to_string())?;
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let mut read = Vec::new();
-        let mut unread = Vec::new();
-        let mut starred = Vec::new();
-        let mut unstarred = Vec::new();
-        for mark in &pending {
-            match mark.field.as_str() {
-                "is_read" if mark.value => read.push(mark.remote_id),
-                "is_read" => unread.push(mark.remote_id),
-                "is_starred" if mark.value => starred.push(mark.remote_id),
-                "is_starred" => unstarred.push(mark.remote_id),
-                _ => {}
-            }
-        }
-        remote
-            .mark_entries_status(&read, true)
-            .await
-            .map_err(|error| error.to_string())?;
-        remote
-            .mark_entries_status(&unread, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        remote
-            .set_starred_entries(&starred, true)
-            .await
-            .map_err(|error| error.to_string())?;
-        remote
-            .set_starred_entries(&unstarred, false)
-            .await
-            .map_err(|error| error.to_string())?;
-        database.write(workspace.to_owned(), move |store| {
-            store.acknowledge_remote_marks(&pending).map_err(Into::into)
-        })?;
     }
 }
 

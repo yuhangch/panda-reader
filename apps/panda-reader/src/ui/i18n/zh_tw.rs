@@ -205,18 +205,18 @@ pub(super) const TABLE: &[(&str, &str)] = &[
     ("Version {} is available.", "版本 {} 已發布。"),
     ("Update check failed:", "檢查更新失敗："),
     ("Check now", "立即檢查"),
-    ("Clean old update downloads", "清理舊更新安裝檔"),
+    ("Clear update downloads", "清理更新下載檔案"),
     (
         "Wait for the update download to finish",
         "請等待更新下載完成後再清理",
     ),
     (
-        "No old update downloads to remove",
-        "沒有可清理的舊更新安裝檔",
+        "No downloaded update packages to remove",
+        "沒有可清理的更新安裝檔",
     ),
     (
-        "Removed {} old update download(s)",
-        "已清理 {} 個舊更新安裝檔",
+        "Removed {} downloaded update package(s)",
+        "已清理 {} 個更新安裝檔",
     ),
     ("Update and restart", "更新並重新啟動"),
     ("Next launch", "下次啟動"),
@@ -588,6 +588,13 @@ pub(super) const TABLE: &[(&str, &str)] = &[
 ];
 
 pub(super) const ERROR_TABLE: &[(&str, &str)] = &[
+    ("OPML import incomplete", "OPML 匯入未全部完成"),
+    ("OPML file exceeds 8 MiB", "OPML 檔案超過 8 MiB"),
+    ("Could not sync reading state", "無法同步閱讀狀態"),
+    (
+        "Sync the connected provider account before changing cached subscriptions or article state",
+        "請先同步目前連線的帳號，再修改快取中的訂閱或文章狀態",
+    ),
     ("Background service stopped", "背景服務已關閉"),
     ("Invalid Miniflux URL", "Miniflux 網址無效"),
     (

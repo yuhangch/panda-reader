@@ -9,6 +9,7 @@ const ARTICLE_PAGE: i64 = 20;
 
 impl ReaderWindow {
     pub(in crate::ui) fn select_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.save_current_reading_progress(cx);
         let article_id = self.update_article_reader(cx, |reader| {
             let article_id = reader.requested_article_id.take();
             reader.request_epoch.next();
@@ -68,6 +69,7 @@ impl ReaderWindow {
         let (revision, after, scope, search, is_empty) = self.update_article_list(cx, |list, _| {
             if !append {
                 list.pending_navigation = None;
+                list.snapshot_pending = true;
             }
             list.snapshot_revision = list.snapshot_revision.wrapping_add(1);
             let revision = list.snapshot_revision;
@@ -105,6 +107,9 @@ impl ReaderWindow {
                     return;
                 }
                 this.update_article_list(cx, |list, _| {
+                    if !append {
+                        list.snapshot_pending = false;
+                    }
                     list.is_loading = false;
                     list.is_loading_more = false;
                 });
@@ -412,7 +417,7 @@ impl ReaderWindow {
                 Some(index) => {
                     let next = index as isize + delta;
                     if next < 0 || next >= articles.len() as isize {
-                        if next >= articles.len() as isize && delta > 0 {
+                        if next >= articles.len() as isize && delta > 0 && self.can_load_more(cx) {
                             self.update_article_list(cx, |list, _| {
                                 list.pending_navigation =
                                     Some((delta, unread_only, articles.len()));
@@ -453,6 +458,7 @@ impl ReaderWindow {
     }
 
     pub(in crate::ui) fn can_load_more(&self, cx: &App) -> bool {
-        self.list.read(cx).has_more
+        let list = self.list.read(cx);
+        list.has_more && !list.snapshot_pending
     }
 }

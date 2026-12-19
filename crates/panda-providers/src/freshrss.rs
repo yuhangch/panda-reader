@@ -3,17 +3,26 @@ use crate::{
     numeric_id,
 };
 use anyhow::{Context as _, bail};
+use panda_miniflux::provider_http;
 use reqwest::{Client, Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use url::Url;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FreshRssConnection {
     pub endpoint: String,
     pub username: String,
     pub password: String,
+}
+
+impl std::fmt::Debug for FreshRssConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreshRssConnection").finish_non_exhaustive()
+    }
 }
 
 impl FreshRssConnection {
@@ -46,13 +55,17 @@ impl FreshRssConnection {
 pub struct FreshRss {
     connection: FreshRssConnection,
     client: Client,
-    session_cache: std::sync::Arc<tokio::sync::Mutex<Option<(Session, Instant)>>>,
+    session_cache: Arc<Mutex<Option<CachedSession>>>,
 }
 
-#[derive(Clone, Debug)]
 struct Session {
     auth: String,
     token: String,
+}
+
+struct CachedSession {
+    session: Arc<Session>,
+    created: Instant,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,14 +86,11 @@ enum FreshRssCursor {
 
 impl FreshRss {
     pub(super) fn new(connection: FreshRssConnection) -> anyhow::Result<Self> {
-        let client = Client::builder()
-            .user_agent("PandaReader/0.1")
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let client = provider_http::client()?;
         Ok(Self {
             connection,
             client,
-            session_cache: std::sync::Arc::default(),
+            session_cache: Arc::default(),
         })
     }
 
@@ -89,11 +99,13 @@ impl FreshRss {
         Ok(base.join(path)?)
     }
 
-    async fn session(&self) -> anyhow::Result<Session> {
-        if let Some((session, created)) = self.session_cache.lock().await.as_ref()
-            && created.elapsed() < Duration::from_secs(15 * 60)
+    async fn session(&self) -> anyhow::Result<Arc<Session>> {
+        // Keep the lock during login so concurrent requests share one refresh.
+        let mut cache = self.session_cache.lock().await;
+        if let Some(cached) = cache.as_ref()
+            && cached.created.elapsed() < Duration::from_secs(15 * 60)
         {
-            return Ok(session.clone());
+            return Ok(cached.session.clone());
         }
         let login = self
             .client
@@ -104,9 +116,9 @@ impl FreshRss {
             ])
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let login = provider_http::read_body(login, provider_http::MAX_AUTH_BYTES).await?;
+        let login = String::from_utf8_lossy(&login);
         let sid = login
             .lines()
             .find_map(|line| line.strip_prefix("SID="))
@@ -124,14 +136,17 @@ impl FreshRss {
             .auth_request(&session, Method::GET, "reader/api/0/token")?
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let session = Session {
+            .error_for_status()?;
+        let token = provider_http::read_body(token, provider_http::MAX_AUTH_BYTES).await?;
+        let token = String::from_utf8_lossy(&token);
+        let session = Arc::new(Session {
             auth: session.auth,
             token: token.trim().to_owned(),
-        };
-        *self.session_cache.lock().await = Some((session.clone(), Instant::now()));
+        });
+        *cache = Some(CachedSession {
+            session: session.clone(),
+            created: Instant::now(),
+        });
         Ok(session)
     }
 
@@ -149,18 +164,22 @@ impl FreshRss {
 
     async fn request_with_retry(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         make_request: impl Fn(&Session) -> anyhow::Result<RequestBuilder>,
     ) -> anyhow::Result<reqwest::Response> {
         let response = make_request(session)?.send().await?;
         if response.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Ok(response.error_for_status()?);
         }
+        drop(response);
         {
             let mut cache = self.session_cache.lock().await;
-            if cache.as_ref().is_some_and(|(current, _)| {
-                current.auth == session.auth && current.token == session.token
-            }) {
+            // A late 401 must not invalidate a newer login, even when the
+            // server returned the same token strings for both sessions.
+            if cache
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(&cached.session, session))
+            {
                 *cache = None;
             }
         }
@@ -170,22 +189,21 @@ impl FreshRss {
 
     async fn json(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         path: &str,
         query: &[(&str, String)],
     ) -> anyhow::Result<Value> {
-        self.request_with_retry(session, |session| {
-            Ok(self.auth_request(session, Method::GET, path)?.query(query))
-        })
-        .await?
-        .json()
-        .await
-        .map_err(Into::into)
+        let response = self
+            .request_with_retry(session, |session| {
+                Ok(self.auth_request(session, Method::GET, path)?.query(query))
+            })
+            .await?;
+        provider_http::json(response).await
     }
 
     async fn mutate(
         &self,
-        session: &Session,
+        session: &Arc<Session>,
         path: &str,
         values: &[(&str, String)],
     ) -> anyhow::Result<()> {
@@ -274,6 +292,7 @@ impl FreshRss {
     pub(super) async fn all_entries(&self) -> anyhow::Result<Vec<RemoteEntry>> {
         let session = self.session().await?;
         let mut cursor = String::new();
+        let mut seen = std::collections::HashSet::new();
         let mut output = Vec::new();
         loop {
             let mut query = vec![("output", "json".to_owned()), ("n", "500".to_owned())];
@@ -301,8 +320,11 @@ impl FreshRss {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            if rows.is_empty() || next.is_empty() || next == cursor {
+            if next.is_empty() {
                 break;
+            }
+            if !seen.insert(next.clone()) {
+                bail!("FreshRSS returned a repeated continuation cursor");
             }
             cursor = next;
         }
@@ -370,8 +392,10 @@ impl FreshRss {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let has_more =
-            !rows.is_empty() && !next.is_empty() && Some(next.as_str()) != continuation.as_deref();
+        if !next.is_empty() && Some(next.as_str()) == continuation.as_deref() {
+            bail!("FreshRSS returned a repeated continuation cursor");
+        }
+        let has_more = !next.is_empty();
         let next_state = if has_more {
             if let Some((since, until, _)) = window {
                 FreshRssCursor::Window {
@@ -788,6 +812,39 @@ mod tests {
     }
 
     #[test]
+    fn empty_page_with_continuation_is_not_a_checkpoint() {
+        let (endpoint, server) = mock_server(4, |line, _| {
+            if line.contains("/accounts/ClientLogin") {
+                (200, "SID=session\nAuth=auth-token")
+            } else if line.contains("/reader/api/0/token") {
+                (200, "csrf")
+            } else {
+                (200, r#"{"items":[],"continuation":"next"}"#)
+            }
+        });
+        let client =
+            FreshRss::new(FreshRssConnection::new(&endpoint, "reader", "secret").unwrap()).unwrap();
+        let runtime = runtime();
+        let page = runtime
+            .block_on(client.entries_page(SyncMode::Initial, None))
+            .unwrap();
+        assert!(page.entries.is_empty());
+        assert!(page.has_more);
+        let repeated =
+            runtime.block_on(client.entries_page(SyncMode::Initial, page.next_cursor.as_ref()));
+        assert!(
+            matches!(repeated, Err(error) if error.to_string().contains("repeated continuation"))
+        );
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .iter()
+                .any(|(line, _)| line.contains("c=next"))
+        );
+    }
+
+    #[test]
     fn refreshes_cached_session_once_after_an_unauthorized_response() {
         use std::sync::{
             Arc,
@@ -822,6 +879,50 @@ mod tests {
             requests
                 .iter()
                 .filter(|(line, _)| line.ends_with("/reader/api/0/token HTTP/1.1"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn concurrent_login_and_late_unauthorized_share_the_current_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = AtomicUsize::new(0);
+        let (endpoint, server) = mock_server(6, move |line, _| {
+            if line.contains("/accounts/ClientLogin") {
+                (200, "SID=session\nAuth=same-auth")
+            } else if line.contains("/reader/api/0/token") {
+                (200, "same-csrf")
+            } else if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                (401, "late unauthorized")
+            } else {
+                (200, r#"{"subscriptions":[]}"#)
+            }
+        });
+        let client =
+            FreshRss::new(FreshRssConnection::new(&endpoint, "reader", "secret").unwrap()).unwrap();
+        runtime().block_on(async {
+            let (first, second) = tokio::join!(client.session(), client.session());
+            let old = first.unwrap();
+            assert!(Arc::ptr_eq(&old, &second.unwrap()));
+            client.session_cache.lock().await.as_mut().unwrap().created -=
+                Duration::from_secs(16 * 60);
+            let current = client.session().await.unwrap();
+            assert!(!Arc::ptr_eq(&old, &current));
+            assert_eq!(old.auth, current.auth);
+            assert_eq!(old.token, current.token);
+            client
+                .json(&old, "reader/api/0/subscription/list", &[])
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&current, &client.session().await.unwrap()));
+        });
+        assert_eq!(
+            server
+                .join()
+                .unwrap()
+                .iter()
+                .filter(|(line, _)| line.contains("/accounts/ClientLogin"))
                 .count(),
             2
         );

@@ -28,20 +28,12 @@ impl Store {
             }
             match self.fetch_feed(&url, None, None).await {
                 Ok((Some(feed), etag, modified)) => {
-                    self.save_feed(&url, feed, None, etag, modified)?;
-                    if let Some(folder) = folder {
-                        self.connection.execute(
-                            "UPDATE feeds SET folder=?1 WHERE feed_url=?2 AND workspace=?3",
-                            params![folder, url, self.workspace],
-                        )?;
-                    }
-                    if let Some(title) = title.filter(|name| !name.trim().is_empty()) {
-                        self.connection.execute(
-                            "UPDATE feeds SET title=?1 WHERE feed_url=?2 AND workspace=?3",
-                            params![title, url, self.workspace],
-                        )?;
-                    }
-                    added += 1;
+                    added += usize::from(self.persist_imported_feed(
+                        &url,
+                        FetchedFeed::from_parsed(feed, etag, modified),
+                        title,
+                        folder,
+                    )?);
                 }
                 Ok((None, _, _)) => {}
                 Err(error) => eprintln!("skipping OPML feed {url}: {error}"),

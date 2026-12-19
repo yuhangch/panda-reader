@@ -11,6 +11,52 @@ use services::{AppServices, Command};
 use tokio::sync::oneshot;
 
 #[test]
+fn search_index_completion_is_signalled_after_historical_rows_are_searchable() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("library.sqlite3");
+    panda_store::Store::migrate(&database).unwrap();
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.org/feed','Feed');
+         INSERT INTO articles(id,feed_id,guid,title) VALUES(1,1,'one','Historical search fixture');
+         UPDATE article_fts_state SET last_article_id=0,complete=0 WHERE id=1;",
+        )
+        .unwrap();
+    drop(connection);
+    let services = AppServices::start(
+        database.clone(),
+        dir.path().join("providers.json"),
+        dir.path().join("translator.json"),
+        dir.path().join("plugins"),
+        "local",
+        Default::default(),
+        false,
+        30,
+        services::ArticleFetchNetwork::default(),
+    );
+    let mut completion = services.search_index_complete();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            completion.wait_for(|complete| *complete),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    });
+    let store = panda_store::Store::open_read_workspace(&database, "local").unwrap();
+    let snapshot = store
+        .snapshot(Scope::All, "Historical search fixture", 20, None, false)
+        .unwrap();
+    assert_eq!(snapshot.articles.len(), 1);
+}
+
+#[test]
 fn plugin_changes_that_leave_body_unchanged_keep_translation() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("library.sqlite3");
